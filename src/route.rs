@@ -503,7 +503,14 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
     if job == Job::Passthrough {
         // Strip EXIF/XMP (always) and ICC (when requested) from WebP; GIF has neither in practice.
         let bytes = if animation.format == Format::Webp {
-            Bytes::from(crate::animation::sanitize_webp(&raw_bytes, strip_icc))
+            Bytes::from(
+                crate::animation::sanitize_webp(&raw_bytes, strip_icc).ok_or_else(|| {
+                    Error::Decode(
+                        "malformed animated WebP container; refusing to pass through unsanitised metadata"
+                            .to_owned(),
+                    )
+                })?,
+            )
         } else {
             raw_bytes
         };

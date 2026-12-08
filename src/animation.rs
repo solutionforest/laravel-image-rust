@@ -260,16 +260,17 @@ fn encode_gif(mut frames: Vec<Frame>, loop_count: LoopCount) -> Result<Vec<u8>, 
 
 /// Strips EXIF/XMP chunks from a WebP (always) and its ICC profile (`strip_icc`), updating the
 /// `VP8X` feature flags and RIFF size. Non-WebP input is returned unchanged.
-pub(crate) fn sanitize_webp(bytes: &[u8], strip_icc: bool) -> Vec<u8> {
-    let Some(chunks) = parse_riff_chunks(bytes) else {
-        return bytes.to_vec();
-    };
+///
+/// Fails closed: returns `None` when the RIFF container cannot be fully parsed, because a
+/// truncated or malformed file may hide `EXIF`/`XMP` chunks that could not be removed.
+pub(crate) fn sanitize_webp(bytes: &[u8], strip_icc: bool) -> Option<Vec<u8>> {
+    let chunks = parse_riff_chunks(bytes)?;
     let has_exif_or_xmp = chunks
         .iter()
         .any(|(fourcc, _)| matches!(*fourcc, b"EXIF" | b"XMP "));
     let has_icc = chunks.iter().any(|(fourcc, _)| *fourcc == b"ICCP");
     if !(has_exif_or_xmp || strip_icc && has_icc) {
-        return bytes.to_vec();
+        return Some(bytes.to_vec());
     }
 
     let mut out = Vec::with_capacity(bytes.len());
@@ -297,7 +298,7 @@ pub(crate) fn sanitize_webp(bytes: &[u8], strip_icc: bool) -> Vec<u8> {
     }
     let riff_size = u32::try_from(out.len().saturating_sub(8)).unwrap_or(u32::MAX);
     out[4..8].copy_from_slice(&riff_size.to_le_bytes());
-    out
+    Some(out)
 }
 
 fn parse_riff_chunks(bytes: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
@@ -327,5 +328,33 @@ fn append_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8], payload: &[u8]) {
     out.extend_from_slice(payload);
     if payload.len() % 2 == 1 {
         out.push(0);
+    }
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::{append_riff_chunk, sanitize_webp};
+
+    fn webp_with_exif() -> Vec<u8> {
+        let mut out = b"RIFF\0\0\0\0WEBP".to_vec();
+        append_riff_chunk(&mut out, b"VP8X", &[0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        append_riff_chunk(&mut out, b"ANIM", &[0; 6]);
+        append_riff_chunk(&mut out, b"EXIF", b"Exif\0\0GPS-secret");
+        let size = u32::try_from(out.len() - 8).unwrap_or(u32::MAX);
+        out[4..8].copy_from_slice(&size.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn strips_exif_from_well_formed_webp() {
+        let clean = sanitize_webp(&webp_with_exif(), false);
+        assert!(clean.is_some_and(|b| !b.windows(4).any(|w| w == b"EXIF")));
+    }
+
+    #[test]
+    fn truncated_webp_fails_closed() {
+        let full = webp_with_exif();
+        // The trailing EXIF chunk now claims more bytes than exist.
+        assert!(sanitize_webp(&full[..full.len() - 3], false).is_none());
     }
 }

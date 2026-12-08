@@ -34,6 +34,7 @@ mod driver;
 mod filters;
 mod format;
 mod image;
+mod memcache;
 mod route;
 mod transform;
 
@@ -100,6 +101,9 @@ pub struct ImageConfig {
     /// Reject any non-preset visual parameter (`IMAGE_PRESETS_ONLY`, default false).
     #[env("IMAGE_PRESETS_ONLY", default = false)]
     pub presets_only: bool,
+    /// Byte budget for the optional in-memory derivative LRU (`0` = disabled).
+    #[env("IMAGE_MEMORY_CACHE_BYTES", default = 0)]
+    pub memory_cache_bytes: u64,
 }
 
 impl fmt::Debug for ImageConfig {
@@ -118,6 +122,7 @@ impl fmt::Debug for ImageConfig {
             .field("route", &self.route)
             .field("presets", &self.presets)
             .field("presets_only", &self.presets_only)
+            .field("memory_cache_bytes", &self.memory_cache_bytes)
             .finish()
     }
 }

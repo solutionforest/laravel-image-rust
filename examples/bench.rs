@@ -129,6 +129,20 @@ fn main() {
         black_box(bytes.len());
     });
 
+    // Route-shaped cold path: the signed /img route knows the target size before decoding and
+    // passes it as a hint so the JPEG decoder can shrink-on-load.
+    let hinted_jpeg_ms = measure("cover 400x400 -> JPEG q82 (hinted)", 40, || {
+        let bytes =
+            Image::from_bytes_with_limit_and_hint(black_box(&source), u64::MAX, Some((400, 400)))
+                .unwrap()
+                .cover(400, 400)
+                .to_jpg()
+                .quality(82)
+                .to_bytes()
+                .unwrap();
+        black_box(bytes.len());
+    });
+
     measure("cover 400x400 -> WebP q82", 20, || {
         let bytes = Image::from_bytes(black_box(&source))
             .unwrap()
@@ -137,6 +151,18 @@ fn main() {
             .quality(82)
             .to_bytes()
             .unwrap();
+        black_box(bytes.len());
+    });
+
+    measure("cover 400x400 -> AVIF q82", 5, || {
+        let bytes =
+            Image::from_bytes_with_limit_and_hint(black_box(&source), u64::MAX, Some((400, 400)))
+                .unwrap()
+                .cover(400, 400)
+                .to_avif()
+                .quality(82)
+                .to_bytes()
+                .unwrap();
         black_box(bytes.len());
     });
 
@@ -173,5 +199,9 @@ fn main() {
     println!(
         "this crate {ours_jpeg_ms:.2} ms vs image crate {baseline_ms:.2} ms -> {:.2}x faster",
         baseline_ms / ours_jpeg_ms
+    );
+    println!(
+        "this crate hinted (shrink-on-load) {hinted_jpeg_ms:.2} ms -> {:.2}x faster than image crate",
+        baseline_ms / hinted_jpeg_ms
     );
 }

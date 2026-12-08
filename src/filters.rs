@@ -154,43 +154,91 @@ pub(crate) fn invert(img: &mut RgbaImage) {
     });
 }
 
-/// Adjusts brightness by `-100..=100`.
-pub(crate) fn brightness(img: &mut RgbaImage, amount: i8) {
+/// Builds the per-channel LUT for a brightness adjustment (`None` when identity).
+fn brightness_map(amount: i8) -> Option<[u8; 256]> {
     let clamped = i32::from(amount.clamp(-100, 100));
     if clamped == 0 {
-        return;
+        return None;
     }
     let delta = (f32::from(clamped as i16) * 2.55).round() as i32;
-    let lut: [u8; 256] = std::array::from_fn(|i| (i as i32 + delta).clamp(0, 255) as u8);
-    apply_rgb_lut(img, &lut);
+    Some(std::array::from_fn(|i| {
+        (i as i32 + delta).clamp(0, 255) as u8
+    }))
+}
+
+/// Builds the per-channel LUT for a contrast adjustment (`None` when identity).
+fn contrast_map(amount: i8) -> Option<[u8; 256]> {
+    let clamped = f32::from(amount.clamp(-100, 100));
+    if clamped == 0.0 {
+        return None;
+    }
+    let factor = ((100.0 + clamped) / 100.0).powi(2);
+    Some(std::array::from_fn(|i| {
+        let v = ((i as f32 / 255.0) - 0.5).mul_add(factor, 0.5) * 255.0;
+        v.round().clamp(0.0, 255.0) as u8
+    }))
+}
+
+/// Builds the per-channel LUT for a gamma adjustment (`None` when identity).
+fn gamma_map(value: f32) -> Option<[u8; 256]> {
+    let g = value.clamp(0.1, 10.0);
+    if (g - 1.0).abs() < 1e-4 {
+        return None;
+    }
+    let inv = 1.0 / g;
+    Some(std::array::from_fn(|i| {
+        let v = (i as f32 / 255.0).powf(inv) * 255.0;
+        v.round().clamp(0.0, 255.0) as u8
+    }))
+}
+
+/// Composes brightness, contrast, and gamma (in that order) into one LUT so the pipeline makes a
+/// single pass over the pixels instead of three. Returns `None` when all three are identity.
+pub(crate) fn combined_adjustment_lut(
+    brightness: Option<i8>,
+    contrast: Option<i8>,
+    gamma: Option<f32>,
+) -> Option<[u8; 256]> {
+    let bright = brightness.and_then(brightness_map);
+    let contrast = contrast.and_then(contrast_map);
+    let gamma = gamma.and_then(gamma_map);
+    if bright.is_none() && contrast.is_none() && gamma.is_none() {
+        return None;
+    }
+    Some(std::array::from_fn(|i| {
+        let mut v = i as u8;
+        if let Some(lut) = &bright {
+            v = lut[usize::from(v)];
+        }
+        if let Some(lut) = &contrast {
+            v = lut[usize::from(v)];
+        }
+        if let Some(lut) = &gamma {
+            v = lut[usize::from(v)];
+        }
+        v
+    }))
+}
+
+/// Adjusts brightness by `-100..=100`.
+pub(crate) fn brightness(img: &mut RgbaImage, amount: i8) {
+    if let Some(lut) = brightness_map(amount) {
+        apply_rgb_lut(img, &lut);
+    }
 }
 
 /// Adjusts contrast by `-100..=100`.
 pub(crate) fn contrast(img: &mut RgbaImage, amount: i8) {
-    let clamped = f32::from(amount.clamp(-100, 100));
-    if clamped == 0.0 {
-        return;
+    if let Some(lut) = contrast_map(amount) {
+        apply_rgb_lut(img, &lut);
     }
-    let factor = ((100.0 + clamped) / 100.0).powi(2);
-    let lut: [u8; 256] = std::array::from_fn(|i| {
-        let v = ((i as f32 / 255.0) - 0.5).mul_add(factor, 0.5) * 255.0;
-        v.round().clamp(0.0, 255.0) as u8
-    });
-    apply_rgb_lut(img, &lut);
 }
 
 /// Applies gamma correction (`0.1..=10.0`, where `1.0` is identity).
 pub(crate) fn gamma(img: &mut RgbaImage, value: f32) {
-    let g = value.clamp(0.1, 10.0);
-    if (g - 1.0).abs() < 1e-4 {
-        return;
+    if let Some(lut) = gamma_map(value) {
+        apply_rgb_lut(img, &lut);
     }
-    let inv = 1.0 / g;
-    let lut: [u8; 256] = std::array::from_fn(|i| {
-        let v = (i as f32 / 255.0).powf(inv) * 255.0;
-        v.round().clamp(0.0, 255.0) as u8
-    });
-    apply_rgb_lut(img, &lut);
 }
 
 /// Adjusts color saturation by `-100..=100` (`-100` is fully desaturated).
@@ -300,7 +348,7 @@ pub(crate) fn pixelate(img: &mut RgbaImage, size: u8) {
     }
 }
 
-fn apply_rgb_lut(img: &mut RgbaImage, lut: &[u8; 256]) {
+pub(crate) fn apply_rgb_lut(img: &mut RgbaImage, lut: &[u8; 256]) {
     img.as_mut().par_chunks_exact_mut(4).for_each(|px| {
         px[0] = lut[usize::from(px[0])];
         px[1] = lut[usize::from(px[1])];

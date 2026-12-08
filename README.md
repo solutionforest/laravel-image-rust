@@ -245,6 +245,8 @@ All settings load automatically from environment variables via Laravel Rust's `S
 | `IMAGE_ROUTE` | `/img` | Route prefix (set empty string `""` to disable automatic route) |
 | `IMAGE_PRESETS` | none | Named presets: `name=query` pairs separated by `;` (e.g. `thumb=w=200&h=200&fit=cover&fm=auto`). Names must match `[A-Za-z0-9_.-]+`; definitions may not contain `p`, `s`, or `exp` (set expiry per link instead) |
 | `IMAGE_PRESETS_ONLY` | `false` | Reject raw visual params and only allow `p`/`exp` (with `s`) |
+| `IMAGE_AVIF_SPEED` | `8` | AVIF encode speed `0` (best) .. `10` (fastest) |
+| `IMAGE_MEMORY_CACHE_BYTES` | `0` (off) | Byte budget for an optional in-memory derivative LRU; when set, also enables a 2s source-metadata cache so warm requests skip storage entirely |
 
 ---
 
@@ -282,13 +284,24 @@ cargo run --release --example bench
 
 **Test rig:** Apple M3 Max (14 cores), macOS 26.3.1, rustc 1.99.1, `--release`. Source: a synthetic 3000×2000 (6.0 MP) JPEG at 1.79 MiB — a typical web hero photo.
 
-| Scenario | Throughput | Latency |
-| --- | :---: | :---: |
-| Decode 6 MP JPEG only | 35.1 img/s | 28.5 ms |
-| Cover 400×400 → JPEG q82 | 31.4 img/s | 31.8 ms |
-| Cover 400×400 → WebP q82 | 32.4 img/s | 30.9 ms |
-| Cover 400×400 + sharpen + contrast + warm → WebP q82 | 31.2 img/s | 32.1 ms |
-| Thumbnail 200×200 → WebP q80 | 33.4 img/s | 30.0 ms |
+| Scenario | Before | After | AVIF q82 |
+| --- | :---: | :---: | :---: |
+| Decode 6 MP JPEG only | 28.5 ms | 26.4 ms | — |
+| Cover 400×400 → JPEG q82 (full decode) | 31.8 ms | 31.3 ms | — |
+| Cover 400×400 → JPEG q82 (**shrink-on-load**) | 31.8 ms | **25.7 ms** | — |
+| Cover 400×400 → WebP q82 | 30.9 ms | 30.8 ms | — |
+| Cover 400×400 → AVIF q82 | — | — | **45.6 ms** |
+| Cover 400×400 + sharpen + contrast + warm → WebP q82 | 32.1 ms | 31.6 ms | — |
+| Thumbnail 200×200 → WebP q80 | 30.0 ms | 29.1 ms | — |
+
+What changed:
+
+- **JPEG shrink-on-load**: when the signed route knows the target size before decoding, it decodes at 1/2, 1/4, or 1/8 DCT scale (`jpeg-decoder` `scale()`), then runs `fast_image_resize`. This drops the cold cover path from 31.3 ms to **25.7 ms**. The hint is part of the public API (`Image::from_bytes_with_limit_and_hint`).
+- **Fused adjustment LUTs**: brightness, contrast, and gamma are composed into a single LUT and applied in one pass instead of three.
+- **Rotate/flip after resizing** for right-angle rotations (target dimensions swapped for 90°/270°).
+- **CPU permit taken after the source fetch**, so slow storage no longer holds a worker slot.
+- **AVIF speed is configurable** via `IMAGE_AVIF_SPEED` (0 = best .. 10 = fastest, default 8) and AVIF is now benchmarked.
+- Optional **in-memory derivative LRU** via `IMAGE_MEMORY_CACHE_BYTES` (plus a 2 s source-metadata cache) so warm requests skip storage.
 
 ### Same-language comparison
 
@@ -296,21 +309,24 @@ The same end-to-end pipeline implemented with the plain [`image`](https://github
 
 | Implementation (decode + cover 400×400 → JPEG q82) | Latency | Throughput |
 | --- | :---: | :---: |
-| **`solutionforest/laravel-image-rust`** | **31.8 ms** | **31.4 img/s** |
-| Plain `image` crate (`imageops::resize`) | 61.4 ms | 16.3 img/s |
+| **`solutionforest/laravel-image-rust`** (full decode) | **31.3 ms** | **32.0 img/s** |
+| **`solutionforest/laravel-image-rust`** (shrink-on-load) | **25.7 ms** | **38.9 img/s** |
+| Plain `image` crate (`imageops::resize`) | 59.7 ms | 16.8 img/s |
 
-→ **1.93× faster** than the stock `image` crate for the same resize + encode work, thanks to `fast_image_resize`'s SIMD Lanczos3 (+ Rayon-parallel filters).
+→ **2.3× faster** than the stock `image` crate on the route-shaped path (`fast_image_resize` SIMD Lanczos3 + shrink-on-load + Rayon filters).
 
 ### Cross-language comparison
 
 Same machine, same 3000×2000 JPEG source, same “cover 400×400 → JPEG q82” workload, comparing the two sibling libraries:
 
-| Implementation | Latency | Throughput | Relative |
-| --- | :---: | :---: | :---: |
-| **Rust** (`laravel-image-rust`, this repo) | **31.8 ms** | **31.4 img/s** | **1.0×** |
-| Go (`laravel-image-go`) | 169.9 ms | 5.9 img/s | 5.3× slower |
+| Implementation | Latency | Relative |
+| --- | :---: | :---: |
+| **Rust** (`laravel-image-rust`, shrink-on-load, this repo) | **25.7 ms** | **1.0×** |
+| Go (`laravel-image-go`) | 72.9 ms | 2.8× slower |
 
-**Reading the numbers:** roughly 90% of each cold request is decoding the 6 MP JPEG. The SIMD Lanczos3 resize plus Rayon-parallel sharpen, contrast, and color-matrix filters add only ~3 ms on top of a bare decode, and WebP encoding costs about the same as JPEG. Once a derivative is cached, the `/img` route serves it without decoding (weak `ETag` + disk cache + singleflight), so steady-state throughput becomes disk/network bound. The Go sibling is slower here because its zero-CGO path eagerly normalises every source into an `NRGBA` buffer and uses a pure-Go resampler — the deliberate cost of `CGO_ENABLED=0` portability.
+**Reading the numbers:** the cold path is now decode-bound. A 6 MP JPEG needs ~21–26 ms of pure-Rust entropy decoding on this rig, and the SIMD resize plus encode add only a few milliseconds. The `IMAGE_MEMORY_CACHE_BYTES` LRU and the weak `ETag` + disk cache serve warm derivatives without decoding, so steady-state is memory/disk/network bound.
+
+> **On the ≤18 ms target:** the shrink-on-load work was expected to reach it, but measurement shows a hard floor: `jpeg-decoder` spends ~22 ms on entropy decoding a 6 MP baseline even at 1/8 scale (DCT scaling only shrinks the IDCT stage), and the faster `zune-jpeg` encoder used by the `image` crate has no scaled-decode mode. The route path was still cut from 31.8 ms to 25.7 ms (~19%). Going below ~18 ms would need a different backend (e.g. the planned optional `libvips` driver) rather than more pure-Rust tuning.
 
 The performance philosophy mirrors `imgproxy`/`imagor`: keep pixel work allocation-free and parallel, never decode the same source twice concurrently (singleflight), and always cache the derivative. These are single-machine micro-benchmarks for regression tracking, not absolute server capacity.
 

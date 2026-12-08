@@ -20,6 +20,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 - **100% Pure Rust by default** — `#![forbid(unsafe_code)]`, zero native C dependencies, SIMD Lanczos3 resizing (`fast_image_resize`), and Rayon-parallel color filters.
 - **Laravel PHP 13 fluent parity** — `from_storage`, `from_path`, `from_bytes`, `from_base64`, `cover_at` (anchors & focal points), `contain` (hex or automatic `dominant` color), `store` / `store_as` / `store_publicly`, `when` / `unless`, and `into_response`.
 - **Full dynamic on-the-fly URL engine** — `GET /img/{*path}` supports crop, resize, DPR, rotate, flip, sharpen, contrast, brightness, gamma, saturation, blur, pixelate, named presets (`warm`, `cool`, `vivid`, `vintage`, `noir`, `grayscale`, `sepia`, `invert`), and `fm=auto` (`Accept` AVIF/WebP negotiation).
+- **Expiring links, named URL presets & `srcset`** — optional signed `exp=<unix>` expiry, `p=<name>` presets from `IMAGE_PRESETS`, an `IMAGE_PRESETS_ONLY` lockdown mode, and width/DPR `srcset` helpers.
 - **Production guardrails built in** — constant-time HMAC-SHA256 signature verification, strict query whitelist, pre-decode pixel limits (`IMAGE_MAX_PIXELS`), disk derivative caching, weak `ETag` + `304 Not Modified`, singleflight deduplication, core-bounded concurrency, and `laravel image:clear`.
 - **Cross-language contract** — shares `contracts/golden-vectors.json` with [`solutionforest/laravel-image-go`](https://github.com/solutionforest/laravel-image-go), so Rust and Go services behind the same CDN generate and verify identical signed URLs.
 
@@ -193,7 +194,28 @@ flowchart LR
 | `filter` | comma-separated: `grayscale`, `sepia`, `invert`, `warm`, `cool`, `vivid`, `vintage`, `noir` | Named filter presets applied in order |
 | `fm` | `auto`, `jpg`, `png`, `webp`, `avif`, `gif`, `bmp` | `auto` negotiates AVIF -> WebP -> fallback + `Vary: Accept` |
 | `q` | `1..=100` | Lossy output quality |
+| `p` | a name from `IMAGE_PRESETS` | Expands the named preset first; explicit params override it |
+| `exp` | positive unix timestamp | Optional expiry bound into the HMAC; `403` once passed |
 | `s` | 32-char lowercase hex | Required truncated HMAC-SHA256 signature |
+
+### Expiring Links, Named Presets & `srcset`
+
+```rust
+use std::time::{SystemTime, UNIX_EPOCH};
+use laravel_image::{Fit, Transform, preset_url, srcset, srcset_dpr, url_until};
+
+let expires_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 3_600;
+let expiring = url_until("photos/hero.jpg", &Transform::new().width(800).fit(Fit::Cover), expires_at)?;
+
+// Configure presets via IMAGE_PRESETS; `preset_url` reads them (and the signing key) from config.
+let thumb = preset_url("photos/hero.jpg", "thumb", &Transform::new())?; // -> /img/photos/hero.jpg?p=thumb&s=...
+
+// Responsive helpers return signed srcset strings. Widths/DPRs default to 320/640/960/1280 and 1x/2x/3x.
+let widths = srcset("/img", key, "photos/hero.jpg", &Transform::new().fit(Fit::Cover), &[])?;
+let dpis = srcset_dpr("/img", key, "photos/hero.jpg", &Transform::new().fit(Fit::Cover), &[])?;
+```
+
+A preset expands before the cache key is hashed, so a preset URL and its explicit equivalent share one cache file, and `exp` is omitted from the cache key so different expiry links reuse the same derivative. In `IMAGE_PRESETS_ONLY=true` mode only `p`, `exp`, and `s` are accepted; raw `w`/`h`/`filter`/... params return `400`, which prevents cache-busting with arbitrary signed variants.
 
 ### Clearing Cached Derivatives
 
@@ -221,6 +243,8 @@ All settings load automatically from environment variables via Laravel Rust's `S
 | `IMAGE_MAX_AGE` | `31536000` | `Cache-Control` `max-age` seconds |
 | `IMAGE_PRIVATE` | `false` | Emit `Cache-Control: private` instead of `public, immutable` |
 | `IMAGE_ROUTE` | `/img` | Route prefix (set empty string `""` to disable automatic route) |
+| `IMAGE_PRESETS` | none | Named presets: `name=query` pairs separated by `;` (e.g. `thumb=w=200&h=200&fit=cover&fm=auto`) |
+| `IMAGE_PRESETS_ONLY` | `false` | Reject raw visual params and only allow `p`/`exp` (with `s`) |
 
 ---
 

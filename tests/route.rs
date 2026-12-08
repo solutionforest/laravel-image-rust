@@ -2,25 +2,44 @@
 //! storage helpers, caching, singleflight, `ETag`/304, `fm=auto`, and `image:clear`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use laravel::Application;
 use laravel::http::IntoResponse;
 use laravel::storage::{self, Bytes};
 use laravel::testing::prelude::*;
 use laravel_image::{
-    Color, Filter, Fit, Format, Image, ImageConfig, ImageServiceProvider, Transform, url,
+    Color, Filter, Fit, Format, Image, ImageConfig, ImageServiceProvider, Transform,
+    signed_preset_url, signed_url_until, srcset, srcset_dpr, url,
 };
 
+const TEST_KEY: &str = "base64:solutionforest-test-key-32-bytes";
+
+fn thumb_presets() -> HashMap<String, String> {
+    HashMap::from([(
+        "thumb".to_owned(),
+        "w=120&h=120&fit=cover&fm=png".to_owned(),
+    )])
+}
+
 async fn test_app(private: bool) -> Application {
+    test_app_with(private, false).await
+}
+
+async fn test_app_with(private: bool, presets_only: bool) -> Application {
     let app = Application::configure()
         .with_providers(|providers| {
             providers.add(ImageServiceProvider);
         })
         .with_config(move |config, _| {
-            config.app.key = Some("base64:solutionforest-test-key-32-bytes".to_owned());
+            config.app.key = Some(TEST_KEY.to_owned());
             let img = config.section_mut::<ImageConfig>();
             img.max_dimension = 1000;
             img.max_pixels = 1_000_000;
             img.private = private;
+            img.presets = vec!["thumb=w=120&h=120&fit=cover&fm=png".to_owned()];
+            img.presets_only = presets_only;
         })
         .create();
     app.boot().await.expect("boot app");
@@ -226,4 +245,142 @@ async fn storage_helpers_and_private_cache_control_work_end_to_end() {
         res.header("cache-control"),
         Some("private, max-age=31536000")
     );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn expiry_presets_cache_equivalence_presets_only_and_srcset() {
+    let app = test_app(false).await;
+    let key = TEST_KEY;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let base = Transform::new()
+        .width(120)
+        .height(120)
+        .fit(Fit::Cover)
+        .format(Format::Png);
+
+    let (expired, valid_exp, tampered, preset_url, explicit_url) = app
+        .scope(async || {
+            let _fake = storage::fake("local");
+            let png = Image::create_with_color(400, 200, Color::rgb(90, 40, 200))
+                .to_png()
+                .to_bytes()
+                .expect("seed png");
+            storage::disk("local")
+                .expect("local disk")
+                .put("photos/hero.png", Bytes::from(png))
+                .await
+                .expect("put seed");
+
+            let expired =
+                signed_url_until("/img", key, "photos/hero.png", &base, now - 60).expect("expired");
+            let valid =
+                signed_url_until("/img", key, "photos/hero.png", &base, now + 3600).expect("valid");
+            let tampered = valid.replace(
+                &format!("exp={}", now + 3600),
+                &format!("exp={}", now + 7200),
+            );
+            assert_ne!(tampered, valid);
+            let preset_url = signed_preset_url(
+                "/img",
+                key,
+                "photos/hero.png",
+                "thumb",
+                &thumb_presets(),
+                &Transform::new(),
+            )
+            .expect("preset url");
+            let explicit_url = url("photos/hero.png", &base).expect("explicit url");
+            (expired, valid, tampered, preset_url, explicit_url)
+        })
+        .await;
+
+    // Expired -> 403.
+    app.get(&expired).await.assert_status(403);
+    // Tampered exp (signature no longer matches) -> 403.
+    app.get(&tampered).await.assert_status(403);
+
+    // Valid expiring URL serves and caps Cache-Control at the remaining lifetime.
+    let valid_res = app.get(&valid_exp).await;
+    valid_res.assert_ok();
+    let cache_control = valid_res.header("cache-control").expect("cache-control");
+    let max_age: u64 = cache_control
+        .split("max-age=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|value| value.parse().ok())
+        .expect("max-age value");
+    assert!(max_age <= 3600, "max-age {max_age} must not run past exp");
+
+    // Preset URL and the equivalent explicit URL hit the same derivative cache file.
+    let preset_res = app.get(&preset_url).await;
+    preset_res.assert_ok();
+    let explicit_res = app.get(&explicit_url).await;
+    explicit_res.assert_ok();
+    assert_eq!(
+        preset_res.header("etag"),
+        explicit_res.header("etag"),
+        "preset and explicit URLs must share a cache entry"
+    );
+    let cache_key = preset_res
+        .header("etag")
+        .expect("etag")
+        .trim_start_matches("W/")
+        .trim_matches('"')
+        .to_owned();
+    app.scope(async || {
+        let disk = storage::disk("local").expect("local disk");
+        disk.get(&format!(".image-cache/photos/hero.png/{cache_key}.png"))
+            .await
+            .expect("preset-populated cache file");
+    })
+    .await;
+
+    // Unknown preset -> 400 before signature verification matters.
+    app.get("/img/photos/hero.png?p=nope&s=00000000000000000000000000000000")
+        .await
+        .assert_status(400);
+
+    // srcset helpers produce signed descriptors.
+    let widths = srcset("/img", key, "photos/hero.png", &base, &[100, 200]).expect("srcset");
+    assert!(widths.contains(" 100w") && widths.contains(" 200w"));
+    let dprs = srcset_dpr("/img", key, "photos/hero.png", &base, &[]).expect("srcset dpr");
+    assert!(dprs.contains(" 1x") && dprs.contains(" 3x"));
+
+    // Presets-only mode accepts a preset but rejects raw visual parameters -> 400.
+    let strict = test_app_with(false, true).await;
+    let strict_preset = signed_preset_url(
+        "/img",
+        key,
+        "photos/hero.png",
+        "thumb",
+        &thumb_presets(),
+        &Transform::new(),
+    )
+    .expect("strict preset url");
+    strict
+        .scope(async || {
+            let _fake = storage::fake("local");
+            let png = Image::create_with_color(400, 200, Color::rgb(90, 40, 200))
+                .to_png()
+                .to_bytes()
+                .expect("seed png");
+            storage::disk("local")
+                .expect("local disk")
+                .put("photos/hero.png", Bytes::from(png))
+                .await
+                .expect("put seed");
+        })
+        .await;
+    strict.get(&strict_preset).await.assert_ok();
+    strict
+        .get("/img/photos/hero.png?p=thumb&w=300&s=00000000000000000000000000000000")
+        .await
+        .assert_status(400);
+    strict
+        .get("/img/photos/hero.png?w=300&s=00000000000000000000000000000000")
+        .await
+        .assert_status(400);
 }

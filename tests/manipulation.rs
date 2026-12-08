@@ -24,6 +24,8 @@ fn default_config() -> ImageConfig {
         max_age: 31_536_000,
         private: false,
         route: "/img".to_owned(),
+        presets: Vec::new(),
+        presets_only: false,
     }
 }
 

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use laravel::axum::body::Body;
 use laravel::http::{IntoResponse, Request, Response, StatusCode, header};
@@ -127,6 +127,45 @@ pub fn url(path: &str, transform: &Transform) -> laravel::Result<String> {
     Ok(signed_url(&config.route, &key, path, transform)?)
 }
 
+/// Builds a signed URL bound to a unix expiry using the running Laravel application's
+/// [`ImageConfig`].
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidParameter`] for unsafe paths or [`Error::InvalidConfig`] when no signing
+/// key is configured.
+pub fn url_until(path: &str, transform: &Transform, expires_at: u64) -> laravel::Result<String> {
+    let config = laravel::config().section::<ImageConfig>().clone();
+    let key = signing_key(&config)?;
+    Ok(signed_url_until(
+        &config.route,
+        &key,
+        path,
+        transform,
+        expires_at,
+    )?)
+}
+
+/// Builds a signed `p=<preset>` URL using the running application's configured presets.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidParameter`] for an unknown preset or unsafe path, or
+/// [`Error::InvalidConfig`] when no signing key is configured.
+pub fn preset_url(path: &str, preset: &str, overrides: &Transform) -> laravel::Result<String> {
+    let config = laravel::config().section::<ImageConfig>().clone();
+    let key = signing_key(&config)?;
+    let presets = config.preset_map()?;
+    Ok(signed_preset_url(
+        &config.route,
+        &key,
+        path,
+        preset,
+        &presets,
+        overrides,
+    )?)
+}
+
 /// Builds a signed URL explicitly without needing an active application context.
 ///
 /// # Errors
@@ -149,6 +188,116 @@ pub fn signed_url(
     }
 }
 
+/// Builds a signed URL bound to a unix expiry (`exp`).
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidParameter`] if `path` is invalid.
+pub fn signed_url_until(
+    route_prefix: &str,
+    key: &str,
+    path: &str,
+    transform: &Transform,
+    expires_at: u64,
+) -> Result<String, Error> {
+    let expiring = transform.clone().expires_at(expires_at);
+    signed_url(route_prefix, key, path, &expiring)
+}
+
+/// Builds a `p=<preset>` signed URL whose signature covers the expanded preset plus any overrides,
+/// so it matches the equivalent explicit URL exactly.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidParameter`] for an unknown preset, an invalid path, or an invalid override.
+pub fn signed_preset_url<S: std::hash::BuildHasher>(
+    route_prefix: &str,
+    key: &str,
+    path: &str,
+    preset: &str,
+    presets: &HashMap<String, String, S>,
+    overrides: &Transform,
+) -> Result<String, Error> {
+    let norm = normalize_path(path)?;
+    if !presets.contains_key(preset) {
+        return Err(Error::InvalidParameter(format!(
+            "unknown preset `{preset}`"
+        )));
+    }
+    let overrides_query = overrides.query();
+    let raw_query = if overrides_query.is_empty() {
+        format!("p={preset}")
+    } else {
+        format!("p={preset}&{overrides_query}")
+    };
+    let (expanded, _) = Transform::parse_with_presets(&raw_query, presets, false)?;
+    let prefix = route_prefix.trim_end_matches('/');
+    let sig = sign(key, norm, &expanded);
+    Ok(format!("{prefix}/{norm}?{raw_query}&s={sig}"))
+}
+
+/// Builds a signed width-descriptor `srcset` string, defaulting to 320, 640, 960, and 1280.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidParameter`] for a zero width or an invalid path.
+pub fn srcset(
+    route_prefix: &str,
+    key: &str,
+    path: &str,
+    transform: &Transform,
+    widths: &[u32],
+) -> Result<String, Error> {
+    const DEFAULT_WIDTHS: [u32; 4] = [320, 640, 960, 1280];
+    let widths = if widths.is_empty() {
+        &DEFAULT_WIDTHS[..]
+    } else {
+        widths
+    };
+    let mut parts = Vec::with_capacity(widths.len());
+    for &width in widths {
+        if width == 0 {
+            return Err(Error::InvalidParameter(
+                "srcset widths must be positive".to_owned(),
+            ));
+        }
+        let url = signed_url(route_prefix, key, path, &transform.clone().width(width))?;
+        parts.push(format!("{url} {width}w"));
+    }
+    Ok(parts.join(", "))
+}
+
+/// Builds a signed DPR-descriptor `srcset` string, defaulting to 1x, 2x, and 3x.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidParameter`] for a DPR outside `1..=4` or an invalid path.
+pub fn srcset_dpr(
+    route_prefix: &str,
+    key: &str,
+    path: &str,
+    transform: &Transform,
+    dprs: &[u8],
+) -> Result<String, Error> {
+    const DEFAULT_DPRS: [u8; 3] = [1, 2, 3];
+    let dprs = if dprs.is_empty() {
+        &DEFAULT_DPRS[..]
+    } else {
+        dprs
+    };
+    let mut parts = Vec::with_capacity(dprs.len());
+    for &dpr in dprs {
+        if !(1..=4).contains(&dpr) {
+            return Err(Error::InvalidParameter(
+                "srcset dprs must be between 1 and 4".to_owned(),
+            ));
+        }
+        let url = signed_url(route_prefix, key, path, &transform.clone().dpr(dpr))?;
+        parts.push(format!("{url} {dpr}x"));
+    }
+    Ok(parts.join(", "))
+}
+
 /// `GET /img/{*path}` — dynamic on-the-fly signed image transformation route.
 ///
 /// Verifies HMAC-SHA256 signature, validates dimension/pixel limits, resolves `fm=auto` via
@@ -158,11 +307,17 @@ pub fn signed_url(
 /// # Errors
 ///
 /// Returns status-mapped [`Error`] (`400`, `403`, `404`, `422`) or storage errors.
+#[allow(clippy::too_many_lines)]
 pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel::Result<Response> {
     let config = laravel::config().section::<ImageConfig>().clone();
     let path = normalize_path(&raw_path)?.to_owned();
 
-    let (transform, signature) = Transform::parse(request.uri().query().unwrap_or(""))?;
+    let presets = config.preset_map()?;
+    let (transform, signature) = Transform::parse_with_presets(
+        request.uri().query().unwrap_or(""),
+        &presets,
+        config.presets_only,
+    )?;
     let key = signing_key(&config)?;
     if !signature
         .as_deref()
@@ -171,6 +326,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         return Err(Error::InvalidSignature.into());
     }
     transform.validate(&config)?;
+    let max_age = effective_max_age(&config, &transform)?;
 
     let accept = request
         .headers()
@@ -204,7 +360,12 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
     let etag_value = format!("W/\"{key_hash}\"");
 
     if if_none_match_hit(request.headers().get(header::IF_NONE_MATCH), &etag_value) {
-        return Ok(not_modified_response(&etag_value, &config, vary_accept));
+        return Ok(not_modified_response(
+            &etag_value,
+            &config,
+            max_age,
+            vary_accept,
+        ));
     }
 
     let cache = resolve_disk(config.cache_disk.as_deref())?;
@@ -220,6 +381,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
             output_format,
             &key_hash,
             &config,
+            max_age,
             vary_accept,
         ));
     }
@@ -231,6 +393,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
             output_format,
             &key_hash,
             &config,
+            max_age,
             vary_accept,
         ));
     }
@@ -260,6 +423,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         output_format,
         &key_hash,
         &config,
+        max_age,
         vary_accept,
     ))
 }
@@ -269,23 +433,43 @@ fn cached_response(
     format: Format,
     key_hash: &str,
     config: &ImageConfig,
+    max_age: u32,
     vary_accept: bool,
 ) -> Response {
     ImageResponse::from_bytes(bytes, format)
         .with_weak_etag(key_hash)
-        .max_age(config.max_age)
+        .max_age(max_age)
         .private(config.private)
         .vary_accept(vary_accept)
         .into_response()
 }
 
-fn not_modified_response(etag: &str, config: &ImageConfig, vary_accept: bool) -> Response {
+fn effective_max_age(config: &ImageConfig, transform: &Transform) -> Result<u32, Error> {
+    let Some(exp) = transform.expiry() else {
+        return Ok(config.max_age);
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    if now >= exp {
+        return Err(Error::Expired);
+    }
+    let capped = (exp - now).min(u64::from(config.max_age));
+    Ok(u32::try_from(capped).unwrap_or(config.max_age))
+}
+
+fn not_modified_response(
+    etag: &str,
+    config: &ImageConfig,
+    max_age: u32,
+    vary_accept: bool,
+) -> Response {
     let mut builder = laravel::axum::http::Response::builder()
         .status(StatusCode::NOT_MODIFIED)
         .header(header::ETAG, etag)
         .header(
             header::CACHE_CONTROL,
-            cache_control(config.max_age, config.private),
+            cache_control(max_age, config.private),
         );
     if vary_accept {
         builder = builder.header(header::VARY, "Accept");
@@ -331,7 +515,7 @@ fn cache_hash(
     hasher.update(b"\0");
     hasher.update(size.to_le_bytes());
     hasher.update(modified.to_le_bytes());
-    hasher.update(transform.query().as_bytes());
+    hasher.update(transform.cache_query().as_bytes());
     hasher.update(b"\0");
     hasher.update(format.as_str().as_bytes());
     hasher.update([quality]);

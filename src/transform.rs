@@ -3,7 +3,7 @@
 //! The canonical parameter order and signature format are shared identically with
 //! `solutionforest/laravel-image-go` (see `contracts/golden-vectors.json`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
@@ -17,6 +17,225 @@ use crate::image::{CropRect, Flip, Image, Position, hex_prefix, scaled_size};
 use crate::{Error, ImageConfig};
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Canonical parameter serialization order shared with `solutionforest/laravel-image-go`.
+const PARAM_ORDER: [&str; 20] = [
+    "w",
+    "h",
+    "dpr",
+    "fit",
+    "pos",
+    "crop",
+    "bg",
+    "rot",
+    "flip",
+    "sharpen",
+    "contrast",
+    "brightness",
+    "gamma",
+    "saturation",
+    "blur",
+    "pixelate",
+    "filter",
+    "fm",
+    "q",
+    "exp",
+];
+
+fn is_known_param(key: &str) -> bool {
+    PARAM_ORDER.contains(&key)
+}
+
+fn parse_preset_definition(query: &str) -> Result<HashMap<String, String>, Error> {
+    let mut params = HashMap::new();
+    for pair in query.trim().split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = pair.split_once('=') else {
+            return Err(Error::InvalidParameter(format!(
+                "preset parameter `{pair}` is missing `=value`"
+            )));
+        };
+        let key = raw_key.trim();
+        match key {
+            "p" => {
+                return Err(Error::InvalidParameter(
+                    "a preset may not reference another preset".to_owned(),
+                ));
+            }
+            "s" => {
+                return Err(Error::InvalidParameter(
+                    "a preset may not contain a signature".to_owned(),
+                ));
+            }
+            other if !is_known_param(other) => {
+                return Err(Error::InvalidParameter(format!(
+                    "unknown preset parameter `{other}`"
+                )));
+            }
+            other => {
+                if params.contains_key(other) {
+                    return Err(Error::InvalidParameter(format!(
+                        "duplicate preset parameter `{other}`"
+                    )));
+                }
+                params.insert(other.to_owned(), percent_decode(raw_val)?);
+            }
+        }
+    }
+    Ok(params)
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_param(transform: &mut Transform, key: &str, val: &str) -> Result<(), Error> {
+    match key {
+        "w" => {
+            let w: u32 = parse_num(key, val)?;
+            if w == 0 {
+                return Err(Error::InvalidParameter(
+                    "w must be greater than 0".to_owned(),
+                ));
+            }
+            transform.width = Some(w);
+        }
+        "h" => {
+            let h: u32 = parse_num(key, val)?;
+            if h == 0 {
+                return Err(Error::InvalidParameter(
+                    "h must be greater than 0".to_owned(),
+                ));
+            }
+            transform.height = Some(h);
+        }
+        "dpr" => {
+            let dpr: u8 = parse_num(key, val)?;
+            if !(1..=4).contains(&dpr) {
+                return Err(Error::InvalidParameter(
+                    "dpr must be between 1 and 4".to_owned(),
+                ));
+            }
+            transform.dpr = (dpr > 1).then_some(dpr);
+        }
+        "fit" => transform.fit = val.parse()?,
+        "pos" => transform.position = val.parse()?,
+        "crop" => transform.crop = Some(val.parse()?),
+        "bg" => transform.background = Some(val.parse()?),
+        "rot" => {
+            let deg: i16 = parse_num(key, val)?;
+            if !(-359..=359).contains(&deg) {
+                return Err(Error::InvalidParameter(
+                    "rot must be between -359 and 359".to_owned(),
+                ));
+            }
+            let norm = deg.rem_euclid(360) as u16;
+            transform.rotate = (norm != 0).then_some(norm);
+        }
+        "flip" => transform.flip = Some(val.parse()?),
+        "sharpen" => {
+            let v: u8 = parse_num(key, val)?;
+            if !(1..=100).contains(&v) {
+                return Err(Error::InvalidParameter(
+                    "sharpen must be between 1 and 100".to_owned(),
+                ));
+            }
+            transform.sharpen = Some(v);
+        }
+        "contrast" => {
+            let v: i8 = parse_num(key, val)?;
+            if !(-100..=100).contains(&v) {
+                return Err(Error::InvalidParameter(
+                    "contrast must be between -100 and 100".to_owned(),
+                ));
+            }
+            transform.contrast = (v != 0).then_some(v);
+        }
+        "brightness" => {
+            let v: i8 = parse_num(key, val)?;
+            if !(-100..=100).contains(&v) {
+                return Err(Error::InvalidParameter(
+                    "brightness must be between -100 and 100".to_owned(),
+                ));
+            }
+            transform.brightness = (v != 0).then_some(v);
+        }
+        "gamma" => {
+            let g: f32 = parse_num(key, val)?;
+            if !(0.1..=10.0).contains(&g) || !g.is_finite() {
+                return Err(Error::InvalidParameter(
+                    "gamma must be between 0.1 and 10.0".to_owned(),
+                ));
+            }
+            let h = (g * 100.0).round() as u16;
+            transform.gamma_hundredths = (h != 100).then_some(h);
+        }
+        "saturation" => {
+            let v: i8 = parse_num(key, val)?;
+            if !(-100..=100).contains(&v) {
+                return Err(Error::InvalidParameter(
+                    "saturation must be between -100 and 100".to_owned(),
+                ));
+            }
+            transform.saturation = (v != 0).then_some(v);
+        }
+        "blur" => {
+            let v: u8 = parse_num(key, val)?;
+            if !(1..=100).contains(&v) {
+                return Err(Error::InvalidParameter(
+                    "blur must be between 1 and 100".to_owned(),
+                ));
+            }
+            transform.blur = Some(v);
+        }
+        "pixelate" => {
+            let v: u8 = parse_num(key, val)?;
+            if !(1..=100).contains(&v) {
+                return Err(Error::InvalidParameter(
+                    "pixelate must be between 1 and 100".to_owned(),
+                ));
+            }
+            transform.pixelate = Some(v);
+        }
+        "filter" => {
+            for part in val.split(',') {
+                if part.trim().is_empty() {
+                    return Err(Error::InvalidParameter(
+                        "filter list contains an empty entry".to_owned(),
+                    ));
+                }
+                let f: Filter = part.parse()?;
+                if !transform.filters.contains(&f) {
+                    transform.filters.push(f);
+                }
+            }
+        }
+        "fm" => transform.format = Some(val.parse()?),
+        "q" => {
+            let q: u8 = parse_num(key, val)?;
+            if !(1..=100).contains(&q) {
+                return Err(Error::InvalidParameter(
+                    "q must be between 1 and 100".to_owned(),
+                ));
+            }
+            transform.quality = Some(q);
+        }
+        "exp" => {
+            let exp: u64 = parse_num(key, val)?;
+            if exp == 0 {
+                return Err(Error::InvalidParameter(
+                    "exp must be a positive unix timestamp".to_owned(),
+                ));
+            }
+            transform.expires_at = Some(exp);
+        }
+        other => {
+            return Err(Error::InvalidParameter(format!(
+                "unknown image parameter `{other}`"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// How a dynamic [`Transform`] fits an image into its requested width and height (`fit=...`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -110,6 +329,7 @@ pub struct Transform {
     filters: Vec<Filter>,
     format: Option<OutputFormat>,
     quality: Option<u8>,
+    expires_at: Option<u64>,
 }
 
 impl Transform {
@@ -268,6 +488,20 @@ impl Transform {
         self
     }
 
+    /// Sets the signed URL expiry as a unix timestamp (`exp`). The value is bound into the HMAC;
+    /// the dynamic route returns `403` once it passes and caps `Cache-Control` to the remainder.
+    #[must_use]
+    pub const fn expires_at(mut self, unix: u64) -> Self {
+        self.expires_at = if unix > 0 { Some(unix) } else { None };
+        self
+    }
+
+    /// Configured signed URL expiry (unix seconds), if any.
+    #[must_use]
+    pub const fn expiry(&self) -> Option<u64> {
+        self.expires_at
+    }
+
     /// Configured output format preference, if any.
     #[must_use]
     pub const fn output_format(&self) -> Option<OutputFormat> {
@@ -283,6 +517,18 @@ impl Transform {
     /// Serializes the transform in canonical parameter order, omitting default values.
     #[must_use]
     pub fn query(&self) -> String {
+        self.query_with(true)
+    }
+
+    /// Serializes the transform like [`Self::query`] but omits `exp`, so a derivative is cached
+    /// once regardless of the link's expiry. Presets are already expanded in `self`, so preset and
+    /// explicit URLs produce the same cache key.
+    #[must_use]
+    pub fn cache_query(&self) -> String {
+        self.query_with(false)
+    }
+
+    fn query_with(&self, include_exp: bool) -> String {
         let mut out = String::new();
         let mut push = |key: &str, val: &dyn fmt::Display| {
             if !out.is_empty() {
@@ -359,26 +605,39 @@ impl Transform {
         if let Some(q) = self.quality {
             push("q", &q);
         }
+        if include_exp && let Some(exp) = self.expires_at {
+            push("exp", &exp);
+        }
 
         out
     }
 
-    /// Parses a URL query string into `(Transform, Option<signature>)`.
+    /// Parses a URL query string, expanding a `p=<name>` preset from `presets` before validating.
     ///
-    /// Parameters may appear in any order. Unknown, duplicate, or out-of-range parameters return
-    /// [`Error::InvalidParameter`].
+    /// Explicit parameters override the preset. When `presets_only` is true, only `p`, `s`, and
+    /// `exp` are accepted, so a public site cannot mint unbounded signed visual variants.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidParameter`] on malformed, duplicate, unknown, or out-of-range keys.
-    #[allow(clippy::too_many_lines)]
-    pub fn parse(query: &str) -> Result<(Self, Option<String>), Error> {
-        let mut transform = Self::new();
+    /// Returns [`Error::InvalidParameter`] on malformed, duplicate, unknown, or out-of-range keys,
+    /// or when the named preset does not exist.
+    pub fn parse_with_presets<S: std::hash::BuildHasher>(
+        query: &str,
+        presets: &HashMap<String, String, S>,
+        presets_only: bool,
+    ) -> Result<(Self, Option<String>), Error> {
         let mut signature: Option<String> = None;
+        let mut preset: Option<String> = None;
+        let mut explicit: HashMap<String, String> = HashMap::new();
         let mut seen = HashSet::new();
 
         if query.is_empty() {
-            return Ok((transform, None));
+            if presets_only {
+                return Err(Error::InvalidParameter(
+                    "presets-only mode requires a `p=` preset".to_owned(),
+                ));
+            }
+            return Ok((Self::new(), None));
         }
 
         for pair in query.split('&') {
@@ -397,147 +656,71 @@ impl Transform {
                     "duplicate parameter `{key}`"
                 )));
             }
-
             match key {
-                "w" => {
-                    let w: u32 = parse_num(key, &val)?;
-                    if w == 0 {
-                        return Err(Error::InvalidParameter(
-                            "w must be greater than 0".to_owned(),
-                        ));
-                    }
-                    transform.width = Some(w);
-                }
-                "h" => {
-                    let h: u32 = parse_num(key, &val)?;
-                    if h == 0 {
-                        return Err(Error::InvalidParameter(
-                            "h must be greater than 0".to_owned(),
-                        ));
-                    }
-                    transform.height = Some(h);
-                }
-                "dpr" => {
-                    let dpr: u8 = parse_num(key, &val)?;
-                    if !(1..=4).contains(&dpr) {
-                        return Err(Error::InvalidParameter(
-                            "dpr must be between 1 and 4".to_owned(),
-                        ));
-                    }
-                    transform.dpr = (dpr > 1).then_some(dpr);
-                }
-                "fit" => transform.fit = val.parse()?,
-                "pos" => transform.position = val.parse()?,
-                "crop" => transform.crop = Some(val.parse()?),
-                "bg" => transform.background = Some(val.parse()?),
-                "rot" => {
-                    let deg: i16 = parse_num(key, &val)?;
-                    if !(-359..=359).contains(&deg) {
-                        return Err(Error::InvalidParameter(
-                            "rot must be between -359 and 359".to_owned(),
-                        ));
-                    }
-                    let norm = deg.rem_euclid(360) as u16;
-                    transform.rotate = (norm != 0).then_some(norm);
-                }
-                "flip" => transform.flip = Some(val.parse()?),
-                "sharpen" => {
-                    let v: u8 = parse_num(key, &val)?;
-                    if !(1..=100).contains(&v) {
-                        return Err(Error::InvalidParameter(
-                            "sharpen must be between 1 and 100".to_owned(),
-                        ));
-                    }
-                    transform.sharpen = Some(v);
-                }
-                "contrast" => {
-                    let v: i8 = parse_num(key, &val)?;
-                    if !(-100..=100).contains(&v) {
-                        return Err(Error::InvalidParameter(
-                            "contrast must be between -100 and 100".to_owned(),
-                        ));
-                    }
-                    transform.contrast = (v != 0).then_some(v);
-                }
-                "brightness" => {
-                    let v: i8 = parse_num(key, &val)?;
-                    if !(-100..=100).contains(&v) {
-                        return Err(Error::InvalidParameter(
-                            "brightness must be between -100 and 100".to_owned(),
-                        ));
-                    }
-                    transform.brightness = (v != 0).then_some(v);
-                }
-                "gamma" => {
-                    let g: f32 = parse_num(key, &val)?;
-                    if !(0.1..=10.0).contains(&g) || !g.is_finite() {
-                        return Err(Error::InvalidParameter(
-                            "gamma must be between 0.1 and 10.0".to_owned(),
-                        ));
-                    }
-                    let h = (g * 100.0).round() as u16;
-                    transform.gamma_hundredths = (h != 100).then_some(h);
-                }
-                "saturation" => {
-                    let v: i8 = parse_num(key, &val)?;
-                    if !(-100..=100).contains(&v) {
-                        return Err(Error::InvalidParameter(
-                            "saturation must be between -100 and 100".to_owned(),
-                        ));
-                    }
-                    transform.saturation = (v != 0).then_some(v);
-                }
-                "blur" => {
-                    let v: u8 = parse_num(key, &val)?;
-                    if !(1..=100).contains(&v) {
-                        return Err(Error::InvalidParameter(
-                            "blur must be between 1 and 100".to_owned(),
-                        ));
-                    }
-                    transform.blur = Some(v);
-                }
-                "pixelate" => {
-                    let v: u8 = parse_num(key, &val)?;
-                    if !(1..=100).contains(&v) {
-                        return Err(Error::InvalidParameter(
-                            "pixelate must be between 1 and 100".to_owned(),
-                        ));
-                    }
-                    transform.pixelate = Some(v);
-                }
-                "filter" => {
-                    for part in val.split(',') {
-                        if part.trim().is_empty() {
-                            return Err(Error::InvalidParameter(
-                                "filter list contains an empty entry".to_owned(),
-                            ));
-                        }
-                        let f: Filter = part.parse()?;
-                        if !transform.filters.contains(&f) {
-                            transform.filters.push(f);
-                        }
-                    }
-                }
-                "fm" => transform.format = Some(val.parse()?),
-                "q" => {
-                    let q: u8 = parse_num(key, &val)?;
-                    if !(1..=100).contains(&q) {
-                        return Err(Error::InvalidParameter(
-                            "q must be between 1 and 100".to_owned(),
-                        ));
-                    }
-                    transform.quality = Some(q);
-                }
                 "s" => signature = Some(val),
+                "p" => {
+                    let name = val.trim();
+                    if name.is_empty() {
+                        return Err(Error::InvalidParameter(
+                            "preset name must not be empty".to_owned(),
+                        ));
+                    }
+                    preset = Some(name.to_owned());
+                }
                 other => {
-                    return Err(Error::InvalidParameter(format!(
-                        "unknown image parameter `{other}`"
-                    )));
+                    if !is_known_param(other) {
+                        return Err(Error::InvalidParameter(format!(
+                            "unknown image parameter `{other}`"
+                        )));
+                    }
+                    explicit.insert(other.to_owned(), val);
                 }
             }
         }
 
+        if presets_only {
+            if preset.is_none() {
+                return Err(Error::InvalidParameter(
+                    "presets-only mode requires a `p=` preset".to_owned(),
+                ));
+            }
+            if let Some(key) = explicit.keys().find(|key| key.as_str() != "exp") {
+                return Err(Error::InvalidParameter(format!(
+                    "presets-only mode rejects parameter `{key}`; use a named preset"
+                )));
+            }
+        }
+
+        let mut merged: HashMap<String, String> = HashMap::new();
+        if let Some(name) = preset {
+            let Some(preset_query) = presets.get(&name) else {
+                return Err(Error::InvalidParameter(format!("unknown preset `{name}`")));
+            };
+            for (key, val) in parse_preset_definition(preset_query)? {
+                merged.insert(key, val);
+            }
+        }
+        for (key, val) in explicit {
+            merged.insert(key, val);
+        }
+
+        let mut transform = Self::new();
+        for key in PARAM_ORDER {
+            if let Some(val) = merged.get(key) {
+                apply_param(&mut transform, key, val)?;
+            }
+        }
+
         Ok((transform, signature))
+    }
+
+    /// Parses a URL query string into `(Transform, Option<signature>)` with no presets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidParameter`] on malformed, duplicate, unknown, or out-of-range keys.
+    pub fn parse(query: &str) -> Result<(Self, Option<String>), Error> {
+        Self::parse_with_presets(query, &HashMap::new(), false)
     }
 
     /// Validates dimension, DPR, quality, and pixel guardrails against [`ImageConfig`].

@@ -37,6 +37,7 @@ mod image;
 mod route;
 mod transform;
 
+use std::collections::HashMap;
 use std::fmt;
 
 use laravel::config::{Config, Env, Section};
@@ -51,7 +52,10 @@ pub use crate::driver::{DecodedImage, ImageDriver, PureRustDriver, Transformatio
 pub use crate::filters::Filter;
 pub use crate::format::{Format, OutputFormat};
 pub use crate::image::{CropRect, DEFAULT_MAX_PIXELS, DEFAULT_QUALITY, Flip, Image, Position};
-pub use crate::route::{ImageResponse, show, signed_url, url};
+pub use crate::route::{
+    ImageResponse, preset_url, show, signed_preset_url, signed_url, signed_url_until, srcset,
+    srcset_dpr, url, url_until,
+};
 pub use crate::transform::{Fit, Transform, normalize_path, sign, verify};
 
 /// Configuration section loaded from `IMAGE_*` environment variables or `with_config`.
@@ -90,6 +94,12 @@ pub struct ImageConfig {
     /// Route prefix for dynamic image serving (set empty string to disable automatic registration).
     #[env("IMAGE_ROUTE", default = "/img")]
     pub route: String,
+    /// Named URL presets used via `p=<name>` (`IMAGE_PRESETS`, `name=query` pairs separated by `;`).
+    #[env("IMAGE_PRESETS", separator = ";")]
+    pub presets: Vec<String>,
+    /// Reject any non-preset visual parameter (`IMAGE_PRESETS_ONLY`, default false).
+    #[env("IMAGE_PRESETS_ONLY", default = false)]
+    pub presets_only: bool,
 }
 
 impl fmt::Debug for ImageConfig {
@@ -106,6 +116,8 @@ impl fmt::Debug for ImageConfig {
             .field("max_age", &self.max_age)
             .field("private", &self.private)
             .field("route", &self.route)
+            .field("presets", &self.presets)
+            .field("presets_only", &self.presets_only)
             .finish()
     }
 }
@@ -148,7 +160,40 @@ impl ImageConfig {
                 "IMAGE_CACHE_PATH must be a non-empty relative directory below the disk root",
             ));
         }
+        for query in self.preset_map()?.values() {
+            Transform::parse_with_presets(query, &HashMap::new(), false).map_err(|_| {
+                Error::InvalidConfig("each IMAGE_PRESETS value must be a valid query")
+            })?;
+        }
         Ok(())
+    }
+
+    /// Parses `IMAGE_PRESETS` entries (`name=query` pairs) into a `name -> query` map.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] when an entry is not a `name=query` pair or has an empty name.
+    pub fn preset_map(&self) -> Result<HashMap<String, String>, Error> {
+        let mut map = HashMap::new();
+        for entry in &self.presets {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let Some((name, query)) = entry.split_once('=') else {
+                return Err(Error::InvalidConfig(
+                    "IMAGE_PRESETS entries must be `name=query` pairs",
+                ));
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(Error::InvalidConfig(
+                    "IMAGE_PRESETS names must not be empty",
+                ));
+            }
+            map.insert(name.to_owned(), query.to_owned());
+        }
+        Ok(map)
     }
 }
 
@@ -202,6 +247,10 @@ pub enum Error {
     #[error("invalid or missing image URL signature")]
     #[status(403)]
     InvalidSignature,
+    /// Signed URL `exp` unix timestamp has passed.
+    #[error("image URL has expired")]
+    #[status(403)]
+    Expired,
     /// Invalid [`ImageConfig`].
     #[error("invalid image config: {0}")]
     #[status(500)]

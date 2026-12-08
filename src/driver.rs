@@ -22,6 +22,8 @@ pub struct DecodedImage {
     pub rgba: RgbaImage,
     /// Detected source format.
     pub format: Format,
+    /// Embedded ICC colour profile, if the source carried one.
+    pub icc_profile: Option<Vec<u8>>,
 }
 
 /// Custom image transformation hook (equivalent to Laravel PHP's `Transformation` contract).
@@ -81,6 +83,26 @@ pub trait ImageDriver: fmt::Debug + Send + Sync {
     ///
     /// Returns [`Error::Encode`] if encoding fails.
     fn encode(&self, image: &RgbaImage, format: Format, quality: u8) -> Result<Vec<u8>, Error>;
+
+    /// Encodes `image` into `format`, embedding `icc` (when the codec supports it) so colour
+    /// profiles survive a transform round-trip.
+    ///
+    /// The default implementation ignores `icc` and calls [`ImageDriver::encode`]; drivers that
+    /// can embed colour profiles (such as [`PureRustDriver`]) override it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encode`] if encoding fails.
+    fn encode_with_icc(
+        &self,
+        image: &RgbaImage,
+        format: Format,
+        quality: u8,
+        icc: Option<&[u8]>,
+    ) -> Result<Vec<u8>, Error> {
+        let _ = icc;
+        self.encode(image, format, quality)
+    }
 }
 
 /// Default pure-Rust image driver (MIT/Apache-2.0 codecs, `#![forbid(unsafe_code)]`).
@@ -127,6 +149,7 @@ impl ImageDriver for PureRustDriver {
             });
         }
         let orientation = decoder.orientation().ok();
+        let icc_profile = decoder.icc_profile().ok().flatten();
         let mut dynamic =
             DynamicImage::from_decoder(decoder).map_err(|e| Error::Decode(e.to_string()))?;
         if let Some(orientation) = orientation {
@@ -136,6 +159,7 @@ impl ImageDriver for PureRustDriver {
         Ok(DecodedImage {
             rgba: dynamic.to_rgba8(),
             format,
+            icc_profile,
         })
     }
 
@@ -174,6 +198,7 @@ impl ImageDriver for PureRustDriver {
             });
         }
         let orientation = header.orientation().ok();
+        let icc_profile = header.icc_profile().ok().flatten();
         drop(header);
 
         // EXIF orientations 5-8 rotate a quarter turn after decode, so the target (expressed in
@@ -200,6 +225,7 @@ impl ImageDriver for PureRustDriver {
             return Ok(DecodedImage {
                 rgba: dynamic.into_rgba8(),
                 format: Format::Jpeg,
+                icc_profile,
             });
         }
 
@@ -207,6 +233,16 @@ impl ImageDriver for PureRustDriver {
     }
 
     fn encode(&self, image: &RgbaImage, format: Format, quality: u8) -> Result<Vec<u8>, Error> {
+        self.encode_with_icc(image, format, quality, None)
+    }
+
+    fn encode_with_icc(
+        &self,
+        image: &RgbaImage,
+        format: Format,
+        quality: u8,
+        icc: Option<&[u8]>,
+    ) -> Result<Vec<u8>, Error> {
         let q = quality.clamp(1, 100);
         let (w, h) = image.dimensions();
         let mut out = Vec::new();
@@ -215,13 +251,19 @@ impl ImageDriver for PureRustDriver {
             Format::Jpeg => {
                 // Flatten alpha onto white for JPEG.
                 let rgb = flatten_to_rgb(image, [255, 255, 255]);
-                let encoder = JpegEncoder::new_with_quality(&mut out, q);
+                let mut encoder = JpegEncoder::new_with_quality(&mut out, q);
+                if let Some(icc) = icc {
+                    let _ = encoder.set_icc_profile(icc.to_vec());
+                }
                 encoder
                     .write_image(&rgb, w, h, ColorType::Rgb8.into())
                     .map_err(|e| Error::Encode(e.to_string()))?;
             }
             Format::Png => {
-                let encoder = PngEncoder::new(&mut out);
+                let mut encoder = PngEncoder::new(&mut out);
+                if let Some(icc) = icc {
+                    let _ = encoder.set_icc_profile(icc.to_vec());
+                }
                 encoder
                     .write_image(image.as_raw(), w, h, ColorType::Rgba8.into())
                     .map_err(|e| Error::Encode(e.to_string()))?;
@@ -229,13 +271,18 @@ impl ImageDriver for PureRustDriver {
             Format::Webp => {
                 #[cfg(feature = "webp-lossy")]
                 {
+                    // The libwebp binding does not expose ICC embedding, so only the pure-Rust
+                    // lossless encoder preserves the profile.
                     if q < 100 {
                         let encoder = webp::Encoder::from_rgba(image.as_raw(), w, h);
                         let mem = encoder.encode(f32::from(q));
                         return Ok(mem.to_vec());
                     }
                 }
-                let encoder = WebPEncoder::new_lossless(&mut out);
+                let mut encoder = WebPEncoder::new_lossless(&mut out);
+                if let Some(icc) = icc {
+                    let _ = encoder.set_icc_profile(icc.to_vec());
+                }
                 encoder
                     .write_image(image.as_raw(), w, h, ColorType::Rgba8.into())
                     .map_err(|e| Error::Encode(e.to_string()))?;
@@ -244,6 +291,8 @@ impl ImageDriver for PureRustDriver {
                 // `IMAGE_AVIF_SPEED` (0 = slowest/best .. 10 = fastest) trades encode time for
                 // compression. Default 8 keeps on-the-fly AVIF responsive.
                 let encoder = AvifEncoder::new_with_speed_quality(&mut out, avif_speed(), q);
+                // The pure-Rust AVIF encoder in `image` 0.25 does not expose ICC embedding, so
+                // colour profiles are dropped for AVIF output (documented limitation).
                 encoder
                     .write_image(image.as_raw(), w, h, ColorType::Rgba8.into())
                     .map_err(|e| Error::Encode(e.to_string()))?;

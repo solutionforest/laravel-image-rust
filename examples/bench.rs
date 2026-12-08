@@ -28,13 +28,13 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use image::{Rgba, RgbaImage};
+use image::{ImageEncoder, Rgba, RgbaImage};
 use laravel_image::{Filter, Format, Image, Position};
 
 const SOURCE_W: u32 = 3000;
 const SOURCE_H: u32 = 2000;
 
-fn synthetic_source() -> Vec<u8> {
+fn synthetic_rgba() -> RgbaImage {
     let mut canvas = RgbaImage::new(SOURCE_W, SOURCE_H);
     let mut state: u32 = 0x1234_5678;
     for y in 0..SOURCE_H {
@@ -47,11 +47,33 @@ fn synthetic_source() -> Vec<u8> {
             canvas.put_pixel(x, y, Rgba([r, g, b, 255]));
         }
     }
-    Image::from_rgba(canvas, Format::Jpeg)
+    canvas
+}
+
+fn synthetic_source() -> Vec<u8> {
+    Image::from_rgba(synthetic_rgba(), Format::Jpeg)
         .to_jpg()
         .quality(90)
         .to_bytes()
         .expect("encode synthetic source")
+}
+
+/// A small recognizable ICC profile; the codec treats it as opaque bytes.
+fn synthetic_icc() -> Vec<u8> {
+    let mut profile = b"SFICC\x00\x00\x00\x04".to_vec();
+    profile.extend((0u8..=127).cycle().take(600));
+    profile
+}
+
+/// Re-encodes the synthetic canvas as a JPEG carrying an ICC profile, to exercise the
+/// AHL-702 colour-profile path (read on decode, re-embedded on encode).
+fn jpeg_with_icc(rgba: &RgbaImage, icc: Vec<u8>) -> Vec<u8> {
+    let rgb = image::DynamicImage::ImageRgba8(rgba.clone()).to_rgb8();
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+    encoder.set_icc_profile(icc).expect("icc profile accepted");
+    encoder.encode_image(&rgb).expect("encode jpeg with icc");
+    out
 }
 
 fn measure<F>(name: &str, iterations: u32, mut run: F) -> f64
@@ -151,6 +173,24 @@ fn main() {
             .quality(82)
             .to_bytes()
             .unwrap();
+        black_box(bytes.len());
+    });
+
+    // AHL-702 colour-profile path: same route-shaped cover, but the source carries an ICC
+    // profile that must be read on decode and re-embedded in the JPEG output.
+    let icc_source = jpeg_with_icc(&synthetic_rgba(), synthetic_icc());
+    measure("cover 400x400 -> JPEG q82 (ICC)", 40, || {
+        let bytes = Image::from_bytes_with_limit_and_hint(
+            black_box(&icc_source),
+            u64::MAX,
+            Some((400, 400)),
+        )
+        .unwrap()
+        .cover(400, 400)
+        .to_jpg()
+        .quality(82)
+        .to_bytes()
+        .unwrap();
         black_box(bytes.len());
     });
 

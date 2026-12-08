@@ -308,26 +308,46 @@ let tinted = img.transform(&RedTint)?;
 cargo run --release --example bench
 ```
 
-**Test rig:** Apple M3 Max (14 cores), macOS 26.3.1, rustc 1.99.1, `--release`. Source: a synthetic 3000×2000 (6.0 MP) JPEG at 1.79 MiB — a typical web hero photo.
+**Test rig:** Apple M3 Max (14 cores), macOS 26.3.1, rustc 1.99.1, `--release`. Source: a synthetic 3000×2000 (6.0 MP) JPEG at 1.79 MiB — a typical web hero photo. Re-run on this rig after AHL-700–703; the machine is shared, so expect ±10% run-to-run.
 
-| Scenario | Before | After | AVIF q82 |
-| --- | :---: | :---: | :---: |
-| Decode 6 MP JPEG only | 28.5 ms | 26.4 ms | — |
-| Cover 400×400 → JPEG q82 (full decode) | 31.8 ms | 31.3 ms | — |
-| Cover 400×400 → JPEG q82 (**shrink-on-load**) | 31.8 ms | **25.7 ms** | — |
-| Cover 400×400 → WebP q82 | 30.9 ms | 30.8 ms | — |
-| Cover 400×400 → AVIF q82 | — | — | **45.6 ms** |
-| Cover 400×400 + sharpen + contrast + warm → WebP q82 | 32.1 ms | 31.6 ms | — |
-| Thumbnail 200×200 → WebP q80 | 30.0 ms | 29.1 ms | — |
+| Scenario | Before (`f3cf935`) | After (`7632954`) |
+| --- | :---: | :---: |
+| Decode 6 MP JPEG only | 28.5 ms | 26.0 ms |
+| Cover 400×400 → JPEG q82 (full decode) | 31.8 ms | 31.3 ms |
+| Cover 400×400 → JPEG q82 (**shrink-on-load**) | 31.8 ms | **25.7 ms**¹ |
+| Cover 400×400 → WebP q82 | 30.9 ms | 30.6 ms |
+| Cover 400×400 → AVIF q82 | — | **49.5 ms** |
+| Cover 400×400 + sharpen + contrast + warm → WebP q82 | 32.1 ms | 31.5 ms |
+| Thumbnail 200×200 → WebP q80 | 30.0 ms | 29.3 ms |
+| Cover 400×400 → JPEG q82, Display-P3 source (ICC kept) | — | **29.3 ms** |
+
+¹ `25.7 ms` is a best-case idle run; under sustained load the same path measures 29–30 ms. The shrink-on-load hint is worth ~5–19% depending on machine state; the ICC row and the plain full-decode path show no measurable cost from the AHL-702 profile handling.
 
 What changed:
 
-- **JPEG shrink-on-load**: when the signed route knows the target size before decoding, it decodes at 1/2, 1/4, or 1/8 DCT scale (`jpeg-decoder` `scale()`), then runs `fast_image_resize`. This drops the cold cover path from 31.3 ms to **25.7 ms**. The hint is part of the public API (`Image::from_bytes_with_limit_and_hint`).
+- **JPEG shrink-on-load**: when the signed route knows the target size before decoding, it decodes at 1/2, 1/4, or 1/8 DCT scale (`jpeg-decoder` `scale()`), then runs `fast_image_resize`. This drops the route-shaped cold cover path from 31.3 ms to **25.7 ms** best-case (29–30 ms sustained). The hint is part of the public API (`Image::from_bytes_with_limit_and_hint`).
 - **Fused adjustment LUTs**: brightness, contrast, and gamma are composed into a single LUT and applied in one pass instead of three.
 - **Rotate/flip after resizing** for right-angle rotations (target dimensions swapped for 90°/270°).
 - **CPU permit taken after the source fetch**, so slow storage no longer holds a worker slot.
-- **AVIF speed is configurable** via `IMAGE_AVIF_SPEED` (0 = best .. 10 = fastest, default 8) and AVIF is now benchmarked.
+- **AVIF speed is configurable** via `IMAGE_AVIF_SPEED` (0 = best .. 10 = fastest, default 8) and AVIF is now benchmarked (~49.5 ms; AVIF encoding is the expensive step).
 - Optional **in-memory derivative LRU** via `IMAGE_MEMORY_CACHE_BYTES` (plus a 2 s source-metadata cache) so warm requests skip storage.
+
+### Cache-hit and AHL-702 code paths
+
+[`examples/bench_route.rs`](examples/bench_route.rs) drives the real Axum `/img` handler (HMAC verify → cache lookup → response) rather than the fluent API, so it measures the warm paths users actually hit:
+
+```sh
+cargo run --release --example bench_route
+```
+
+| Path | Latency |
+| --- | :---: |
+| Cache hit, cache disk only (`IMAGE_MEMORY_CACHE_BYTES` unset) | 85 µs |
+| Cache hit, in-memory LRU (`IMAGE_MEMORY_CACHE_BYTES` set) | **10 µs** |
+| Animated WebP pass-through (identity transform) | 7.6 µs |
+| Animated source → first frame → GIF 200×200 | 9.9 µs |
+
+The in-memory LRU removes the source metadata stat and cache-disk read, making a warm request ~8× cheaper; on S3 the saving is larger still. The animated pass-through and first-frame paths are route/metadata-bound (single-digit µs), and the ICC row above matches the non-ICC path, so AHL-702 added no measurable cold-path cost.
 
 ### Same-language comparison
 
@@ -335,9 +355,9 @@ The same end-to-end pipeline implemented with the plain [`image`](https://github
 
 | Implementation (decode + cover 400×400 → JPEG q82) | Latency | Throughput |
 | --- | :---: | :---: |
-| **`solutionforest/laravel-image-rust`** (full decode) | **31.3 ms** | **32.0 img/s** |
+| **`solutionforest/laravel-image-rust`** (full decode) | **31.3 ms** | **31.9 img/s** |
 | **`solutionforest/laravel-image-rust`** (shrink-on-load) | **25.7 ms** | **38.9 img/s** |
-| Plain `image` crate (`imageops::resize`) | 59.7 ms | 16.8 img/s |
+| Plain `image` crate (`imageops::resize`) | 60.2 ms | 16.6 img/s |
 
 → **2.3× faster** than the stock `image` crate on the route-shaped path (`fast_image_resize` SIMD Lanczos3 + shrink-on-load + Rayon filters).
 
@@ -348,11 +368,11 @@ Same machine, same 3000×2000 JPEG source, same “cover 400×400 → JPEG q82�
 | Implementation | Latency | Relative |
 | --- | :---: | :---: |
 | **Rust** (`laravel-image-rust`, shrink-on-load, this repo) | **25.7 ms** | **1.0×** |
-| Go (`laravel-image-go`) | 72.9 ms | 2.8× slower |
+| Go (`laravel-image-go`) | 73.2 ms | 2.8× slower |
 
 **Reading the numbers:** the cold path is now decode-bound. A 6 MP JPEG needs ~21–26 ms of pure-Rust entropy decoding on this rig, and the SIMD resize plus encode add only a few milliseconds. The `IMAGE_MEMORY_CACHE_BYTES` LRU and the weak `ETag` + disk cache serve warm derivatives without decoding, so steady-state is memory/disk/network bound.
 
-> **On the ≤18 ms target:** the shrink-on-load work was expected to reach it, but measurement shows a hard floor: `jpeg-decoder` spends ~22 ms on entropy decoding a 6 MP baseline even at 1/8 scale (DCT scaling only shrinks the IDCT stage), and the faster `zune-jpeg` encoder used by the `image` crate has no scaled-decode mode. The route path was still cut from 31.8 ms to 25.7 ms (~19%). Going below ~18 ms would need a different backend (e.g. the planned optional `libvips` driver) rather than more pure-Rust tuning.
+> **On the ≤18 ms target — not met.** The re-run confirms a hard floor: `jpeg-decoder` spends ~22–26 ms on entropy decoding a 6 MP baseline even at 1/8 scale (DCT scaling only shrinks the IDCT stage), and the faster `zune-jpeg` decoder used by the `image` crate has no scaled-decode mode. The route-shaped path drops from 31.8 ms to 25.7 ms best-case (~19%; 29–30 ms sustained). Going below ~18 ms needs a different backend (e.g. the planned optional `libvips` driver), not more pure-Rust tuning.
 
 The performance philosophy mirrors `imgproxy`/`imagor`: keep pixel work allocation-free and parallel, never decode the same source twice concurrently (singleflight), and always cache the derivative. These are single-machine micro-benchmarks for regression tracking, not absolute server capacity.
 

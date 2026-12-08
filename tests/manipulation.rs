@@ -24,6 +24,8 @@ fn default_config() -> ImageConfig {
         max_age: 31_536_000,
         private: false,
         route: "/img".to_owned(),
+        presets: Vec::new(),
+        presets_only: false,
     }
 }
 
@@ -655,4 +657,26 @@ fn assert_config_and_path_validation() {
     let mut bad_cfg = default_config();
     "../escape".clone_into(&mut bad_cfg.cache_path);
     assert!(bad_cfg.validate().is_err());
+}
+
+#[test]
+fn preset_config_rejects_unsafe_definitions_and_names() {
+    let rejected: [&[&str]; 7] = [
+        &["thumb=w=100&exp=4102444800"],
+        &["thumb=w=100&s=abc"],
+        &["a=p=b", "b=w=1"],
+        &["th umb=w=100"],
+        &["a&w=9=w=100"],
+        &["thumb=w=100&w=200"],
+        &["thumb=w=1", "thumb=w=2"],
+    ];
+    for entries in rejected {
+        let mut cfg = default_config();
+        cfg.presets = entries.iter().map(|e| (*e).to_owned()).collect();
+        assert!(cfg.validate().is_err(), "{entries:?} should be rejected");
+    }
+
+    let mut cfg = default_config();
+    cfg.presets = vec!["thumb_v2.sm-1=w=100&h=100&fit=cover".to_owned()];
+    assert!(cfg.validate().is_ok());
 }

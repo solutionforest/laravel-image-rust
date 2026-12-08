@@ -1,5 +1,11 @@
 {
-  "version": 1,
+  "version": 2,
+  "presets": {
+    "thumb": "w=200&h=200&fit=cover&fm=auto",
+    "avatar": "w=96&h=96&fit=cover&fm=webp&q=80",
+    "nested": "p=thumb",
+    "expiring": "w=100&exp=4102444800"
+  },
   "vectors": [
     {
       "name": "basic_cover_webp",
@@ -36,6 +42,102 @@
       "input_query": "fit=scale-down&dpr=1&pos=center&rot=0&gamma=1.0",
       "canonical_query": "",
       "signature": "77a99c0915c5f2490f5de60dc2bcc2af"
+    },
+    {
+      "name": "expiry_basic",
+      "key": "test-signing-key-32-bytes-secret!",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "w=800&h=600&fit=cover&fm=webp&q=80&exp=1893456000",
+      "canonical_query": "w=800&h=600&fit=cover&fm=webp&q=80&exp=1893456000",
+      "signature": "2e275d6c934f1a63e66882e243db7b9d"
+    },
+    {
+      "name": "preset_expansion",
+      "key": "another-secret-key",
+      "path": "avatars/u1.jpg",
+      "normalized_path": "avatars/u1.jpg",
+      "input_query": "p=thumb",
+      "canonical_query": "w=200&h=200&fit=cover&fm=auto",
+      "signature": "7c6f218c568e4abccbc8fb507c1b9ee6"
+    },
+    {
+      "name": "preset_explicit_override",
+      "key": "another-secret-key",
+      "path": "avatars/u1.jpg",
+      "normalized_path": "avatars/u1.jpg",
+      "input_query": "p=thumb&w=320&q=90",
+      "canonical_query": "w=320&h=200&fit=cover&fm=auto&q=90",
+      "signature": "506c49b424e43c0ec6ec3e8d71650525"
+    },
+    {
+      "name": "preset_with_expiry",
+      "key": "another-secret-key",
+      "path": "avatars/u1.jpg",
+      "normalized_path": "avatars/u1.jpg",
+      "input_query": "p=thumb&exp=1893456000",
+      "canonical_query": "w=200&h=200&fit=cover&fm=auto&exp=1893456000",
+      "signature": "b9854aa9e03f9268012c03b7ad5c6d8a"
+    },
+    {
+      "name": "presets_only_allows_preset",
+      "key": "another-secret-key",
+      "path": "avatars/u1.jpg",
+      "normalized_path": "avatars/u1.jpg",
+      "input_query": "p=thumb",
+      "presets_only": true,
+      "canonical_query": "w=200&h=200&fit=cover&fm=auto",
+      "signature": "7c6f218c568e4abccbc8fb507c1b9ee6"
+    },
+    {
+      "name": "unknown_preset_rejected",
+      "key": "another-secret-key",
+      "path": "avatars/u1.jpg",
+      "normalized_path": "avatars/u1.jpg",
+      "input_query": "p=nope",
+      "expect_error": true
+    },
+    {
+      "name": "presets_only_rejects_raw_params",
+      "key": "another-secret-key",
+      "path": "avatars/u1.jpg",
+      "normalized_path": "avatars/u1.jpg",
+      "input_query": "p=thumb&w=300",
+      "expect_error": true,
+      "presets_only": true
+    },
+    {
+      "name": "invalid_exp_rejected",
+      "key": "another-secret-key",
+      "path": "avatars/u1.jpg",
+      "normalized_path": "avatars/u1.jpg",
+      "input_query": "exp=abc",
+      "expect_error": true
+    },
+    {
+      "name": "preset_cannot_nest",
+      "key": "another-secret-key",
+      "path": "avatars/u1.jpg",
+      "normalized_path": "avatars/u1.jpg",
+      "input_query": "p=nested",
+      "expect_error": true
+    },
+    {
+      "name": "preset_cannot_contain_exp",
+      "key": "another-secret-key",
+      "path": "avatars/u1.jpg",
+      "normalized_path": "avatars/u1.jpg",
+      "input_query": "p=expiring",
+      "expect_error": true
+    },
+    {
+      "name": "presets_only_requires_preset",
+      "key": "another-secret-key",
+      "path": "avatars/u1.jpg",
+      "normalized_path": "avatars/u1.jpg",
+      "input_query": "exp=4102444800",
+      "expect_error": true,
+      "presets_only": true
     }
   ]
 }

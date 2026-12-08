@@ -96,7 +96,8 @@ impl Format {
                 let param = param.trim();
                 param
                     .strip_prefix("q=")
-                    .and_then(|q| q.parse::<f32>().ok())
+                    .or_else(|| param.strip_prefix("Q="))
+                    .and_then(|q| q.trim().parse::<f32>().ok())
                     .is_some_and(|q| q <= 0.0)
             });
             if zero_q {

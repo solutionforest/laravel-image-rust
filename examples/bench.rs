@@ -1,0 +1,137 @@
+//! Reproducible micro-benchmark for the fluent pipeline of `solutionforest-laravel-image`.
+//!
+//! Run with:
+//!
+//! ```sh
+//! cargo run --release --example bench
+//! ```
+//!
+//! The benchmark synthesises a deterministic 3000x2000 photo-like source, encodes it to a
+//! high-quality JPEG once, then measures real decode -> transform -> encode pipelines that match
+//! what the signed `/img` route executes for a cache miss.
+
+#![allow(
+    clippy::print_stdout,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::items_after_statements,
+    clippy::unreadable_literal,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
+use std::hint::black_box;
+use std::time::Instant;
+
+use image::{Rgba, RgbaImage};
+use laravel_image::{Filter, Format, Image, Position};
+
+const SOURCE_W: u32 = 3000;
+const SOURCE_H: u32 = 2000;
+
+fn synthetic_source() -> Vec<u8> {
+    let mut canvas = RgbaImage::new(SOURCE_W, SOURCE_H);
+    let mut state: u32 = 0x1234_5678;
+    for y in 0..SOURCE_H {
+        for x in 0..SOURCE_W {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (state >> 24) as u8 & 0x1f;
+            let r = ((x * 255 / SOURCE_W) as u8).saturating_add(noise);
+            let g = ((y * 255 / SOURCE_H) as u8).saturating_add(noise / 2);
+            let b = (((x + y) * 255 / (SOURCE_W + SOURCE_H)) as u8).saturating_add(noise);
+            canvas.put_pixel(x, y, Rgba([r, g, b, 255]));
+        }
+    }
+    Image::from_rgba(canvas, Format::Jpeg)
+        .to_jpg()
+        .quality(90)
+        .to_bytes()
+        .expect("encode synthetic source")
+}
+
+fn measure<F>(name: &str, iterations: u32, mut run: F)
+where
+    F: FnMut(),
+{
+    for _ in 0..3 {
+        run();
+    }
+    let start = Instant::now();
+    for _ in 0..iterations {
+        run();
+    }
+    let elapsed = start.elapsed();
+    let per_op_ms = elapsed.as_secs_f64() * 1000.0 / f64::from(iterations);
+    let ops_per_sec = 1000.0 / per_op_ms;
+    println!("{name:<34} {iterations:>5} {per_op_ms:>10.2} {ops_per_sec:>12.1}");
+}
+
+fn main() {
+    let source = synthetic_source();
+    let source_mb = source.len() as f64 / (1024.0 * 1024.0);
+    println!(
+        "Source: {SOURCE_W}x{SOURCE_H} JPEG, {source_mb:.2} MiB ({} bytes)",
+        source.len()
+    );
+    println!(
+        "{:<34} {:>5} {:>10} {:>12}",
+        "scenario", "iters", "ms/op", "ops/sec"
+    );
+
+    measure("decode only", 40, || {
+        let image = Image::from_bytes(black_box(&source)).unwrap();
+        black_box(image.dimensions());
+    });
+
+    measure("cover 400x400 -> JPEG q82", 30, || {
+        let bytes = Image::from_bytes(black_box(&source))
+            .unwrap()
+            .cover(400, 400)
+            .to_jpg()
+            .quality(82)
+            .to_bytes()
+            .unwrap();
+        black_box(bytes.len());
+    });
+
+    measure("cover 400x400 -> WebP q82", 20, || {
+        let bytes = Image::from_bytes(black_box(&source))
+            .unwrap()
+            .cover(400, 400)
+            .to_webp()
+            .quality(82)
+            .to_bytes()
+            .unwrap();
+        black_box(bytes.len());
+    });
+
+    measure("cover 400x400 + sharpen/contrast", 15, || {
+        let bytes = Image::from_bytes(black_box(&source))
+            .unwrap()
+            .cover_at(400, 400, Position::focal(0.5, 0.3))
+            .sharpen(15)
+            .contrast(10)
+            .filter(Filter::Warm)
+            .to_webp()
+            .quality(82)
+            .to_bytes()
+            .unwrap();
+        black_box(bytes.len());
+    });
+
+    measure("thumbnail 200x200 -> WebP q80", 40, || {
+        let bytes = Image::from_bytes(black_box(&source))
+            .unwrap()
+            .cover(200, 200)
+            .to_webp()
+            .quality(80)
+            .to_bytes()
+            .unwrap();
+        black_box(bytes.len());
+    });
+}

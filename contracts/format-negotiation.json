@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "avif_wins_over_webp",
+      "accept": "image/avif,image/webp,*/*",
+      "fallback": "jpg",
+      "expected": "avif"
+    },
+    {
+      "name": "avif_wins_regardless_of_header_order",
+      "accept": "image/webp,image/avif,*/*",
+      "fallback": "jpg",
+      "expected": "avif"
+    },
+    {
+      "name": "webp_when_avif_absent",
+      "accept": "image/webp,image/png,*/*",
+      "fallback": "jpg",
+      "expected": "webp"
+    },
+    {
+      "name": "avif_q0_is_rejected",
+      "accept": "image/avif;q=0,image/webp;q=0.9",
+      "fallback": "jpg",
+      "expected": "webp"
+    },
+    {
+      "name": "both_q0_falls_back",
+      "accept": "image/avif;q=0,image/webp;q=0",
+      "fallback": "png",
+      "expected": "png"
+    },
+    {
+      "name": "non_image_accept_falls_back",
+      "accept": "text/html,*/*",
+      "fallback": "png",
+      "expected": "png"
+    },
+    {
+      "name": "empty_accept_falls_back",
+      "accept": "",
+      "fallback": "gif",
+      "expected": "gif"
+    }
+  ]
+}

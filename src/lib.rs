@@ -35,6 +35,7 @@ mod filters;
 mod format;
 mod image;
 mod memcache;
+mod remote;
 mod route;
 mod transform;
 
@@ -53,6 +54,7 @@ pub use crate::driver::{DecodedImage, ImageDriver, PureRustDriver, Transformatio
 pub use crate::filters::Filter;
 pub use crate::format::{Format, OutputFormat};
 pub use crate::image::{CropRect, DEFAULT_MAX_PIXELS, DEFAULT_QUALITY, Flip, Image, Position};
+pub use crate::remote::RemoteSource;
 pub use crate::route::{
     ImageResponse, preset_url, show, signed_preset_url, signed_url, signed_url_until, srcset,
     srcset_dpr, url, url_until,
@@ -265,6 +267,10 @@ pub enum Error {
     #[error("image URL has expired")]
     #[status(403)]
     Expired,
+    /// Remote source fetch failed or was rejected by the SSRF policy.
+    #[error("remote image source error: {0}")]
+    #[status(400)]
+    RemoteSource(String),
     /// Invalid [`ImageConfig`].
     #[error("invalid image config: {0}")]
     #[status(500)]

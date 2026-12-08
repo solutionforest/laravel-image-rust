@@ -17,6 +17,7 @@ use crate::color::{Background, Color, dominant_color};
 use crate::driver::{ImageDriver, PureRustDriver, Transformation};
 use crate::filters::{self, Filter};
 use crate::format::Format;
+use crate::remote::RemoteSource;
 use crate::route::ImageResponse;
 use crate::{Error, max_pixels};
 
@@ -402,6 +403,31 @@ impl Image {
         let disk_handle = crate::route::resolve_disk(disk)?;
         let bytes = disk_handle.get(path).await?;
         Ok(Self::from_bytes(&bytes)?)
+    }
+
+    /// Fetches and decodes an image from a remote URL with the default SSRF policy.
+    ///
+    /// This is the fluent API (Laravel PHP `Image::fromUrl` parity); the signed HTTP route never
+    /// fetches remote sources in v1. Defaults are HTTPS-only, no host allowlist, 32 MiB cap, a 10s
+    /// timeout, and at most 3 redirects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::RemoteSource`] when the URL is invalid, blocked by the SSRF policy (for
+    /// example loopback, private, link-local, or cloud-metadata addresses), or the fetch fails,
+    /// and decode errors from [`Image::from_bytes`].
+    pub async fn from_url(url: &str) -> Result<Self, Error> {
+        Self::from_url_with(url, &RemoteSource::default()).await
+    }
+
+    /// Fetches and decodes an image from a remote URL with a custom [`RemoteSource`] policy.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Image::from_url`].
+    pub async fn from_url_with(url: &str, options: &RemoteSource) -> Result<Self, Error> {
+        let bytes = crate::remote::fetch(url, options).await?;
+        Self::from_bytes(&bytes)
     }
 
     /// Replaces the encoding driver used by this image (similar to Laravel's `->using('vips')`).

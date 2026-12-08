@@ -17,8 +17,8 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 
 ## Highlights
 
-- **100% Pure Rust by default** — `#![forbid(unsafe_code)]`, zero native C dependencies, SIMD Lanczos3 resizing (`fast_image_resize`), and Rayon-parallel color filters.
-- **Laravel PHP 13 fluent parity** — `from_storage`, `from_path`, `from_bytes`, `from_base64`, `cover_at` (anchors & focal points), `contain` (hex or automatic `dominant` color), `store` / `store_as` / `store_publicly`, `when` / `unless`, and `into_response`.
+- **Pure-Rust image engine by default** — `#![forbid(unsafe_code)]`, zero C dependencies in the decode/transform/encode pipeline, SIMD Lanczos3 resizing (`fast_image_resize`), and Rayon-parallel color filters. (The optional remote `from_url` source uses `reqwest` + `rustls` for TLS.)
+- **Laravel PHP 13 fluent parity** — `from_storage`, `from_path`, `from_url`, `from_bytes`, `from_base64`, `cover_at` (anchors & focal points), `contain` (hex or automatic `dominant` color), `store` / `store_as` / `store_publicly`, `when` / `unless`, and `into_response`.
 - **Full dynamic on-the-fly URL engine** — `GET /img/{*path}` supports crop, resize, DPR, rotate, flip, sharpen, contrast, brightness, gamma, saturation, blur, pixelate, named presets (`warm`, `cool`, `vivid`, `vintage`, `noir`, `grayscale`, `sepia`, `invert`), and `fm=auto` (`Accept` AVIF/WebP negotiation).
 - **Expiring links, named URL presets & `srcset`** — optional signed `exp=<unix>` expiry, `p=<name>` presets from `IMAGE_PRESETS`, an `IMAGE_PRESETS_ONLY` lockdown mode, and width/DPR `srcset` helpers.
 - **Production guardrails built in** — constant-time HMAC-SHA256 signature verification, strict query whitelist, pre-decode pixel limits (`IMAGE_MAX_PIXELS`), disk derivative caching, weak `ETag` + `304 Not Modified`, singleflight deduplication, core-bounded concurrency, and `laravel image:clear`.
@@ -110,8 +110,20 @@ let b = Image::from_path("assets/logo.png")?;
 let c = Image::from_bytes(&raw_bytes)?;
 let d = Image::from_bytes_with_limit(&raw_bytes, 16_000_000)?;
 let e = Image::from_base64("data:image/png;base64,...")?;
-let f = Image::create_with_color(800, 600, Color::rgb(18, 24, 38));
+// HTTPS-only, SSRF-guarded remote source (Laravel PHP `fromUrl` parity)
+let f = Image::from_url("https://images.example.com/hero.jpg").await?;
+let g = Image::from_url_with(
+    "https://images.example.com/hero.jpg",
+    &RemoteSource {
+        allowed_hosts: vec!["images.example.com".to_owned(), "*.cdn.example.com".to_owned()],
+        max_bytes: 16 << 20,
+        ..RemoteSource::default()
+    },
+).await?;
+let h = Image::create_with_color(800, 600, Color::rgb(18, 24, 38));
 ```
+
+`from_url` / `from_url_with` are the fluent API only; the signed HTTP route never fetches remote sources in v1. They are HTTPS-only by default, honour an optional host allowlist, reject loopback/private/link-local/metadata addresses (re-checked on every redirect, max 3 hops), cap body size and duration, and validate the response content type before decoding.
 
 ### Geometry, Crops & Orientation
 ```rust
@@ -248,11 +260,13 @@ All settings load automatically from environment variables via Laravel Rust's `S
 | `IMAGE_AVIF_SPEED` | `8` | AVIF encode speed `0` (best) .. `10` (fastest) |
 | `IMAGE_MEMORY_CACHE_BYTES` | `0` (off) | Byte budget for an optional in-memory derivative LRU; when set, also enables a 2s source-metadata cache so warm requests skip storage entirely |
 
+> **Progressive JPEG / interlaced PNG:** not supported. The pure-Rust `image` encoders cannot emit progressive or interlaced output, so no `IMAGE_PROGRESSIVE` option is offered. Use a custom `ImageDriver` (e.g. a future `libvips` backend) if you need it.
+
 ---
 
 ## Custom Drivers & Transformations
 
-Swap in a custom codec backend (such as `libvips`) via `ImageDriver`, or hook custom pixel algorithms via `Transformation`:
+Swap in a custom codec backend by implementing `ImageDriver`, or hook custom pixel algorithms via `Transformation`:
 
 ```rust
 use laravel_image::{Error, Image, Transformation};
@@ -271,6 +285,8 @@ impl Transformation for RedTint {
 
 let tinted = img.transform(&RedTint)?;
 ```
+
+> **`libvips` is planned, not bundled.** This crate ships only the pure-Rust driver. A `libvips` backend (the `libvips` crate, behind a `vips` Cargo feature) is a planned follow-up and is **not** in this version; implementing `ImageDriver` yourself is the supported extension point today.
 
 ---
 

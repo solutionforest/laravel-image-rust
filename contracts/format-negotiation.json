@@ -26,6 +26,12 @@
       "expected": "webp"
     },
     {
+      "name": "avif_q0_uppercase_is_rejected",
+      "accept": "image/avif;Q=0,image/webp;q=0.9",
+      "fallback": "jpg",
+      "expected": "webp"
+    },
+    {
       "name": "both_q0_falls_back",
       "accept": "image/avif;q=0,image/webp;q=0",
       "fallback": "png",

@@ -17,7 +17,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 
 ## Highlights
 
-- **Pure-Rust image engine by default** — `#![forbid(unsafe_code)]`, zero C dependencies in the decode/transform/encode pipeline, SIMD Lanczos3 resizing (`fast_image_resize`), and Rayon-parallel color filters. (The optional remote `from_url` source uses `reqwest` + `rustls` for TLS.)
+- **Pure-Rust image engine by default** — `#![forbid(unsafe_code)]`, zero C dependencies in the decode/transform/encode pipeline, SIMD Lanczos3 resizing (`fast_image_resize`), and Rayon-parallel color filters. (The built-in remote `from_url` source uses `reqwest` + `rustls` for TLS.)
 - **Laravel PHP 13 fluent parity** — `from_storage`, `from_path`, `from_url`, `from_bytes`, `from_base64`, `cover_at` (anchors & focal points), `contain` (hex or automatic `dominant` color), `store` / `store_as` / `store_publicly`, `when` / `unless`, and `into_response`.
 - **Full dynamic on-the-fly URL engine** — `GET /img/{*path}` supports crop, resize, DPR, rotate, flip, sharpen, contrast, brightness, gamma, saturation, blur, pixelate, named presets (`warm`, `cool`, `vivid`, `vintage`, `noir`, `grayscale`, `sepia`, `invert`), and `fm=auto` (`Accept` AVIF/WebP negotiation).
 - **Expiring links, named URL presets & `srcset`** — optional signed `exp=<unix>` expiry, `p=<name>` presets from `IMAGE_PRESETS`, an `IMAGE_PRESETS_ONLY` lockdown mode, and width/DPR `srcset` helpers.

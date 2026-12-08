@@ -15,6 +15,11 @@ async fn from_url_rejects_ssrf_targets() {
         "https://192.168.1.10/photo.jpg",
         "https://[fd00::1]/photo.jpg",
         "https://[fe80::1]/photo.jpg",
+        "https://[::ffff:127.0.0.1]/photo.jpg",
+        "https://[::ffff:169.254.169.254]/photo.jpg",
+        "https://[::127.0.0.1]/photo.jpg",
+        "https://[64:ff9b::169.254.169.254]/photo.jpg",
+        "https://user:pass@images.example.com/photo.jpg",
     ];
 
     for target in targets {

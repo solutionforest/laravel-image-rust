@@ -138,6 +138,58 @@
       "input_query": "exp=4102444800",
       "expect_error": true,
       "presets_only": true
+    },
+    {
+      "name": "icc_strip",
+      "key": "another-secret-key",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "w=400&icc=strip",
+      "canonical_query": "w=400&icc=strip",
+      "signature": "a9e5ab3fd030d47105cae2d29344a02e"
+    },
+    {
+      "name": "icc_keep_explicit",
+      "key": "another-secret-key",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "icc=keep",
+      "canonical_query": "icc=keep",
+      "signature": "668123137e34d733036f573ddb15ea45"
+    },
+    {
+      "name": "anim_first_gif",
+      "key": "another-secret-key",
+      "path": "anim/sticker.gif",
+      "normalized_path": "anim/sticker.gif",
+      "input_query": "w=200&fm=gif&anim=first",
+      "canonical_query": "w=200&fm=gif&anim=first",
+      "signature": "064f4022b584ea09814c77d30c32803e"
+    },
+    {
+      "name": "combined_icc_anim_order",
+      "key": "test-signing-key-32-bytes-secret!",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "anim=first&icc=strip&w=100",
+      "canonical_query": "w=100&icc=strip&anim=first",
+      "signature": "c5ccd33c6f400117dc906485b531adc9"
+    },
+    {
+      "name": "invalid_icc_rejected",
+      "key": "another-secret-key",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "icc=fancy",
+      "expect_error": true
+    },
+    {
+      "name": "invalid_anim_rejected",
+      "key": "another-secret-key",
+      "path": "anim/sticker.gif",
+      "normalized_path": "anim/sticker.gif",
+      "input_query": "anim=loop",
+      "expect_error": true
     }
   ]
 }

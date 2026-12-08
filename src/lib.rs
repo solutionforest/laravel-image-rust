@@ -28,6 +28,7 @@
 //! # Ok::<(), laravel_image::Error>(())
 //! ```
 
+mod animation;
 mod color;
 mod command;
 mod driver;
@@ -57,7 +58,7 @@ pub use crate::route::{
     ImageResponse, preset_url, show, signed_preset_url, signed_url, signed_url_until, srcset,
     srcset_dpr, url, url_until,
 };
-pub use crate::transform::{Fit, Transform, normalize_path, sign, verify};
+pub use crate::transform::{AnimationMode, Fit, Transform, normalize_path, sign, verify};
 
 /// Configuration section loaded from `IMAGE_*` environment variables or `with_config`.
 #[derive(Clone, PartialEq, Eq, Section)]
@@ -104,6 +105,13 @@ pub struct ImageConfig {
     /// Byte budget for the optional in-memory derivative LRU (`0` = disabled).
     #[env("IMAGE_MEMORY_CACHE_BYTES", default = 0)]
     pub memory_cache_bytes: u64,
+    /// Strip the ICC colour profile from output by default (`IMAGE_STRIP_ICC`, default false).
+    #[env("IMAGE_STRIP_ICC", default = false)]
+    pub strip_icc: bool,
+    /// Maximum number of frames decoded when resizing an animated source
+    /// (`IMAGE_MAX_FRAMES`, default 200).
+    #[env("IMAGE_MAX_FRAMES", default = 200)]
+    pub max_frames: u32,
 }
 
 impl fmt::Debug for ImageConfig {
@@ -123,6 +131,8 @@ impl fmt::Debug for ImageConfig {
             .field("presets", &self.presets)
             .field("presets_only", &self.presets_only)
             .field("memory_cache_bytes", &self.memory_cache_bytes)
+            .field("strip_icc", &self.strip_icc)
+            .field("max_frames", &self.max_frames)
             .finish()
     }
 }
@@ -142,6 +152,11 @@ impl ImageConfig {
         if self.max_dimension == 0 {
             return Err(Error::InvalidConfig(
                 "IMAGE_MAX_DIMENSION must be greater than 0",
+            ));
+        }
+        if self.max_frames == 0 {
+            return Err(Error::InvalidConfig(
+                "IMAGE_MAX_FRAMES must be greater than 0",
             ));
         }
         if !(1..=100).contains(&self.quality) {
@@ -232,6 +247,15 @@ pub enum Error {
     FileTooLarge {
         /// Maximum file size in bytes.
         max_size: u64,
+    },
+    /// Animated source has more frames than the configured limit.
+    #[error("animated image has {frames} frames, exceeding limit of {max_frames}")]
+    #[status(422)]
+    TooManyFrames {
+        /// Number of frames encountered.
+        frames: u32,
+        /// Configured frame limit.
+        max_frames: u32,
     },
     /// Format is not supported by the active driver.
     #[error("unsupported image format: {0}")]

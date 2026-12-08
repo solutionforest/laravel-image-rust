@@ -27,6 +27,8 @@ fn default_config() -> ImageConfig {
         presets: Vec::new(),
         presets_only: false,
         memory_cache_bytes: 0,
+        strip_icc: false,
+        max_frames: 200,
     }
 }
 

@@ -3,8 +3,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
+use image::{AnimationDecoder, Delay, Frame, RgbaImage};
 use laravel::Application;
 use laravel::http::IntoResponse;
 use laravel::storage::{self, Bytes};
@@ -383,4 +386,178 @@ async fn expiry_presets_cache_equivalence_presets_only_and_srcset() {
         .get("/img/photos/hero.png?w=300&s=00000000000000000000000000000000")
         .await
         .assert_status(400);
+}
+
+// ---------------------------------------------------------------------------
+// Animated GIF handling (AHL-702): passthrough, frame-preserving resize, caps
+// ---------------------------------------------------------------------------
+
+/// Encodes `frames` full-canvas RGBA frames with a fixed 100 ms delay into a looping GIF.
+fn animated_gif(frames: u32, width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = GifEncoder::new(&mut out);
+        encoder.set_repeat(Repeat::Infinite).expect("set repeat");
+        let items: Vec<Frame> = (0..frames)
+            .map(|i| {
+                let buffer = RgbaImage::from_fn(width, height, |x, y| {
+                    image::Rgba([
+                        u8::try_from((x + i * 11) % 256).unwrap(),
+                        u8::try_from((y * 3) % 256).unwrap(),
+                        u8::try_from((i * 20) % 256).unwrap(),
+                        255,
+                    ])
+                });
+                Frame::from_parts(buffer, 0, 0, Delay::from_numer_denom_ms(100, 1))
+            })
+            .collect();
+        encoder.encode_frames(items).expect("encode frames");
+    }
+    out
+}
+
+async fn test_app_with_limits(max_pixels: u64, max_frames: u32) -> Application {
+    let app = Application::configure()
+        .with_providers(|providers| {
+            providers.add(ImageServiceProvider);
+        })
+        .with_config(move |config, _| {
+            config.app.key = Some(TEST_KEY.to_owned());
+            let img = config.section_mut::<ImageConfig>();
+            img.max_dimension = 1000;
+            img.max_pixels = max_pixels;
+            img.max_frames = max_frames;
+        })
+        .create();
+    app.boot().await.expect("boot app");
+    app
+}
+
+async fn cached_derivative(app: &Application, source: &str, etag: &str, ext: &str) -> Vec<u8> {
+    let key = etag.trim_start_matches("W/").trim_matches('"').to_owned();
+    let file = format!(".image-cache/{source}/{key}.{ext}");
+    app.scope(async move || {
+        storage::disk("local")
+            .expect("local disk")
+            .get(&file)
+            .await
+            .expect("cached derivative")
+            .to_vec()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn animated_gif_passthrough_resize_first_frame_and_caps() {
+    let gif = animated_gif(10, 40, 20);
+    let app = test_app(false).await;
+    let (identity, resized, first) = app
+        .scope(async || {
+            let _fake = storage::fake("local");
+            storage::disk("local")
+                .expect("local disk")
+                .put("anim/sticker.gif", Bytes::from(gif.clone()))
+                .await
+                .expect("put animated gif");
+            (
+                url("anim/sticker.gif", &Transform::new()).expect("identity url"),
+                url(
+                    "anim/sticker.gif",
+                    &Transform::new().width(20).format(Format::Gif),
+                )
+                .expect("resize url"),
+                url(
+                    "anim/sticker.gif",
+                    &Transform::new()
+                        .width(20)
+                        .format(Format::Gif)
+                        .animation(laravel_image::AnimationMode::First),
+                )
+                .expect("anim=first url"),
+            )
+        })
+        .await;
+
+    // Identity request is served verbatim so the animation is never broken.
+    let res = app.get(&identity).await;
+    res.assert_ok();
+    assert_eq!(res.header("content-type"), Some("image/gif"));
+    let etag = res.header("etag").expect("etag").to_owned();
+    assert_eq!(
+        cached_derivative(&app, "anim/sticker.gif", &etag, "gif").await,
+        gif
+    );
+
+    // Frame-preserving resize keeps all 10 frames, delays, and the new width.
+    let res = app.get(&resized).await;
+    res.assert_ok();
+    let etag = res.header("etag").expect("etag").to_owned();
+    let bytes = cached_derivative(&app, "anim/sticker.gif", &etag, "gif").await;
+    let frames = GifDecoder::new(Cursor::new(bytes))
+        .expect("decode resized gif")
+        .into_frames()
+        .collect_frames()
+        .expect("collect frames");
+    assert_eq!(frames.len(), 10, "frame count preserved");
+    assert_eq!(frames[0].buffer().width(), 20, "frame resized");
+    assert_eq!(
+        frames[0].delay().numer_denom_ms(),
+        (100, 1),
+        "delay preserved"
+    );
+
+    // anim=first explicitly flattens to a single frame.
+    let res = app.get(&first).await;
+    res.assert_ok();
+    let etag = res.header("etag").expect("etag").to_owned();
+    let bytes = cached_derivative(&app, "anim/sticker.gif", &etag, "gif").await;
+    let frames = GifDecoder::new(Cursor::new(bytes))
+        .expect("decode flat gif")
+        .into_frames()
+        .collect_frames()
+        .expect("collect frames");
+    assert_eq!(frames.len(), 1, "anim=first flattens to the first frame");
+}
+
+#[tokio::test]
+async fn animated_gif_frame_and_pixel_caps_return_422() {
+    let gif = animated_gif(10, 40, 20);
+
+    // Frame-count cap: 10 frames > 3 allowed.
+    let app = test_app_with_limits(1_000_000, 3).await;
+    let url_over_frames = app
+        .scope(async || {
+            let _fake = storage::fake("local");
+            storage::disk("local")
+                .expect("local disk")
+                .put("anim/sticker.gif", Bytes::from(gif.clone()))
+                .await
+                .expect("put gif");
+            url(
+                "anim/sticker.gif",
+                &Transform::new().width(20).format(Format::Gif),
+            )
+            .expect("url")
+        })
+        .await;
+    app.get(&url_over_frames).await.assert_status(422);
+
+    // Total-pixels-across-frames cap: 40 * 20 * 10 = 8000 > 5000.
+    let app = test_app_with_limits(5_000, 200).await;
+    let url_over_pixels = app
+        .scope(async || {
+            let _fake = storage::fake("local");
+            storage::disk("local")
+                .expect("local disk")
+                .put("anim/sticker.gif", Bytes::from(gif))
+                .await
+                .expect("put gif");
+            url(
+                "anim/sticker.gif",
+                &Transform::new().width(20).format(Format::Gif),
+            )
+            .expect("url")
+        })
+        .await;
+    app.get(&url_over_pixels).await.assert_status(422);
 }

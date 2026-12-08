@@ -14,7 +14,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 use crate::format::{Format, OutputFormat};
 use crate::image::{Image, hex_prefix};
 use crate::memcache;
-use crate::transform::{Transform, normalize_path, sign, valid_preset_name, verify};
+use crate::transform::{AnimationMode, Transform, normalize_path, sign, valid_preset_name, verify};
 use crate::{Error, ImageConfig};
 
 /// Maximum source file size read by the dynamic HTTP route (64 MiB).
@@ -347,6 +347,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         .into());
     }
 
+    let strip_icc = transform.effective_strip_icc(config.strip_icc);
     let key_hash = cache_hash(
         &path,
         source_size,
@@ -354,6 +355,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         &transform,
         output_format,
         output_quality,
+        strip_icc,
     );
     let etag_value = format!("W/\"{key_hash}\"");
 
@@ -394,6 +396,47 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
     // Fetch the source first: I/O should not hold a CPU permit.
     let raw_bytes = source.get(&path).await.map_err(map_storage_error)?;
 
+    // Detect animation from the container header (no pixel work). An identity request for an
+    // animated source is served verbatim so stickers keep their frames; flipping to `anim=first`
+    // or requesting geometry takes the re-encode path below.
+    let animation = crate::animation::detect(&raw_bytes);
+    if animation.animated && transform.is_identity() && !strip_icc {
+        memcache::put(mem_limit, &cache_file, raw_bytes.clone());
+        let _ = cache.put(&cache_file, raw_bytes.clone()).await;
+        return Ok(cached_response(
+            raw_bytes,
+            output_format,
+            &key_hash,
+            &config,
+            max_age,
+            vary_accept,
+        ));
+    }
+
+    // Reject over-budget animated sources before allocating per-frame buffers.
+    if animation.animated {
+        if animation.frames > config.max_frames {
+            return Err(Error::TooManyFrames {
+                frames: animation.frames,
+                max_frames: config.max_frames,
+            }
+            .into());
+        }
+        if animation.width > 0 && animation.height > 0 {
+            let total = u64::from(animation.width)
+                .saturating_mul(u64::from(animation.height))
+                .saturating_mul(u64::from(animation.frames));
+            if total > config.max_pixels {
+                return Err(Error::TooLarge {
+                    width: animation.width,
+                    height: animation.height,
+                    max_pixels: config.max_pixels,
+                }
+                .into());
+            }
+        }
+    }
+
     // Take the CPU permit only around decode/transform/encode.
     let _permit = cpu_semaphore()
         .acquire()
@@ -401,13 +444,29 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         .map_err(|_| Error::Encode("image worker semaphore closed".to_owned()))?;
 
     let max_pixels = config.max_pixels;
+    let max_frames = config.max_frames;
     let transform_clone = transform.clone();
     let decode_target = transform.decode_target();
+    let animation_mode = transform.animation_mode();
 
     let encoded = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, Error> {
+        if animation.animated && animation_mode == AnimationMode::Auto {
+            if animation.format == Format::Gif && output_format == Format::Gif {
+                return crate::animation::transform_gif(
+                    &raw_bytes,
+                    &transform_clone,
+                    max_pixels,
+                    max_frames,
+                );
+            }
+            return Err(Error::UnsupportedFormat(format!(
+                "animated {} cannot be re-encoded as {}; add anim=first to flatten it",
+                animation.format, output_format
+            )));
+        }
         let image = Image::from_bytes_with_limit_and_hint(&raw_bytes, max_pixels, decode_target)?;
         let processed = transform_clone.apply_with_limit(image, max_pixels)?;
-        processed.encode(output_format, output_quality)
+        processed.encode_with_icc(output_format, output_quality, !strip_icc)
     })
     .await
     .map_err(|e| Error::Encode(format!("image worker panicked: {e}")))??;
@@ -558,6 +617,7 @@ fn cache_hash(
     transform: &Transform,
     format: Format,
     quality: u8,
+    strip_icc: bool,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(path.as_bytes());
@@ -568,6 +628,7 @@ fn cache_hash(
     hasher.update(b"\0");
     hasher.update(format.as_str().as_bytes());
     hasher.update([quality]);
+    hasher.update([u8::from(strip_icc)]);
     hex_prefix(&hasher.finalize()[..16])
 }
 

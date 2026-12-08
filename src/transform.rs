@@ -19,7 +19,7 @@ use crate::{Error, ImageConfig};
 type HmacSha256 = Hmac<Sha256>;
 
 /// Canonical parameter serialization order shared with `solutionforest/laravel-image-go`.
-const PARAM_ORDER: [&str; 20] = [
+const PARAM_ORDER: [&str; 22] = [
     "w",
     "h",
     "dpr",
@@ -39,6 +39,8 @@ const PARAM_ORDER: [&str; 20] = [
     "filter",
     "fm",
     "q",
+    "icc",
+    "anim",
     "exp",
 ];
 
@@ -234,6 +236,23 @@ fn apply_param(transform: &mut Transform, key: &str, val: &str) -> Result<(), Er
             }
             transform.quality = Some(q);
         }
+        "icc" => match val.trim().to_ascii_lowercase().as_str() {
+            "strip" => transform.strip_icc = Some(true),
+            "keep" => transform.strip_icc = Some(false),
+            other => {
+                return Err(Error::InvalidParameter(format!(
+                    "icc must be strip or keep, not `{other}`"
+                )));
+            }
+        },
+        "anim" => match val.trim().to_ascii_lowercase().as_str() {
+            "first" => transform.animation = AnimationMode::First,
+            other => {
+                return Err(Error::InvalidParameter(format!(
+                    "anim must be first, not `{other}`"
+                )));
+            }
+        },
         "exp" => {
             let exp: u64 = parse_num(key, val)?;
             if exp == 0 {
@@ -305,6 +324,28 @@ impl fmt::Display for Fit {
     }
 }
 
+/// How an animated source (GIF/WebP) is handled (`anim=...`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AnimationMode {
+    /// Preserve animation when the output format supports it; otherwise resize frame-by-frame for
+    /// GIF. Identity requests are served as the original bytes.
+    #[default]
+    Auto,
+    /// Explicitly flatten to the first frame (`anim=first`).
+    First,
+}
+
+impl AnimationMode {
+    /// Canonical query value, or `None` for the default (`Auto`).
+    #[must_use]
+    pub const fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::First => Some("first"),
+        }
+    }
+}
+
 /// Builds a canonical query string and HMAC-SHA256 signature for on-the-fly dynamic URLs.
 ///
 /// ```
@@ -344,6 +385,8 @@ pub struct Transform {
     filters: Vec<Filter>,
     format: Option<OutputFormat>,
     quality: Option<u8>,
+    strip_icc: Option<bool>,
+    animation: AnimationMode,
     expires_at: Option<u64>,
 }
 
@@ -503,6 +546,20 @@ impl Transform {
         self
     }
 
+    /// Drops the ICC colour profile from output (`icc=strip`). Pass `false` for `icc=keep`.
+    #[must_use]
+    pub const fn strip_icc(mut self, strip: bool) -> Self {
+        self.strip_icc = Some(strip);
+        self
+    }
+
+    /// Sets the animation handling mode (`anim=first` flattens to the first frame).
+    #[must_use]
+    pub const fn animation(mut self, mode: AnimationMode) -> Self {
+        self.animation = mode;
+        self
+    }
+
     /// Sets the signed URL expiry as a unix timestamp (`exp`). The value is bound into the HMAC;
     /// the dynamic route returns `403` once it passes and caps `Cache-Control` to the remainder.
     #[must_use]
@@ -527,6 +584,48 @@ impl Transform {
     #[must_use]
     pub const fn output_quality(&self) -> Option<u8> {
         self.quality
+    }
+
+    /// Configured animation mode (`anim`).
+    #[must_use]
+    pub const fn animation_mode(&self) -> AnimationMode {
+        self.animation
+    }
+
+    /// Whether the ICC profile should be stripped, applying the URL override over `default_strip`.
+    #[must_use]
+    pub const fn effective_strip_icc(&self, default_strip: bool) -> bool {
+        match self.strip_icc {
+            Some(strip) => strip,
+            None => default_strip,
+        }
+    }
+
+    /// `true` when the transform requests no pixel work and no re-encode, so an animated source can
+    /// be served verbatim without breaking playback.
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        self.width.is_none()
+            && self.height.is_none()
+            && self.dpr.is_none()
+            && self.fit == Fit::ScaleDown
+            && self.position == Position::Center
+            && self.crop.is_none()
+            && self.background.is_none()
+            && self.rotate.is_none()
+            && self.flip.is_none()
+            && self.sharpen.is_none()
+            && self.contrast.is_none()
+            && self.brightness.is_none()
+            && self.gamma_hundredths.is_none()
+            && self.saturation.is_none()
+            && self.blur.is_none()
+            && self.pixelate.is_none()
+            && self.filters.is_empty()
+            && self.format.is_none()
+            && self.quality.is_none()
+            && self.strip_icc.is_none()
+            && self.animation == AnimationMode::Auto
     }
 
     /// Computes the size this transform will resize to, expressed in the *decoded* image's frame
@@ -643,6 +742,12 @@ impl Transform {
         }
         if let Some(q) = self.quality {
             push("q", &q);
+        }
+        if self.strip_icc == Some(true) {
+            push("icc", &"strip");
+        }
+        if let Some(anim) = self.animation.as_str() {
+            push("anim", &anim);
         }
         if include_exp && let Some(exp) = self.expires_at {
             push("exp", &exp);

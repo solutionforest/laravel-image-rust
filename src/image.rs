@@ -250,6 +250,8 @@ pub struct Image {
     format: Format,
     quality: u8,
     driver: Arc<dyn ImageDriver>,
+    /// ICC colour profile carried from the source, preserved through transforms by default.
+    icc_profile: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for Image {
@@ -260,6 +262,10 @@ impl fmt::Debug for Image {
             .field("format", &self.format)
             .field("quality", &self.quality)
             .field("driver", &self.driver)
+            .field(
+                "icc_profile_bytes",
+                &self.icc_profile.as_ref().map_or(0, Vec::len),
+            )
             .finish()
     }
 }
@@ -281,6 +287,7 @@ impl Image {
             format: Format::Png,
             quality: DEFAULT_QUALITY,
             driver: Arc::new(PureRustDriver),
+            icc_profile: None,
         }
     }
 
@@ -292,6 +299,7 @@ impl Image {
             format,
             quality: DEFAULT_QUALITY,
             driver: Arc::new(PureRustDriver),
+            icc_profile: None,
         }
     }
 
@@ -343,6 +351,7 @@ impl Image {
             format: decoded.format,
             quality: DEFAULT_QUALITY,
             driver,
+            icc_profile: decoded.icc_profile,
         })
     }
 
@@ -362,6 +371,7 @@ impl Image {
             format: decoded.format,
             quality: DEFAULT_QUALITY,
             driver,
+            icc_profile: decoded.icc_profile,
         })
     }
 
@@ -457,6 +467,19 @@ impl Image {
     #[must_use]
     pub const fn rgba(&self) -> &RgbaImage {
         &self.rgba
+    }
+
+    /// Returns the source ICC colour profile, if one was present.
+    #[must_use]
+    pub fn icc_profile(&self) -> Option<&[u8]> {
+        self.icc_profile.as_deref()
+    }
+
+    /// Replaces the ICC colour profile carried by this image.
+    #[must_use]
+    pub fn with_icc_profile(mut self, icc: Option<Vec<u8>>) -> Self {
+        self.icc_profile = icc;
+        self
     }
 
     /// Mutably borrows the underlying RGBA pixel buffer (crate-internal for fused passes).
@@ -856,13 +879,37 @@ impl Image {
         self
     }
 
-    /// Encodes the image using an explicit `format` and `quality`.
+    /// Encodes the image using an explicit `format` and `quality`, preserving the ICC profile.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Encode`] if encoding fails.
     pub fn encode(&self, format: Format, quality: u8) -> Result<Vec<u8>, Error> {
-        self.driver.encode(&self.rgba, format, quality)
+        self.encode_with_icc(format, quality, true)
+    }
+
+    /// Encodes the image using an explicit `format` and `quality`.
+    ///
+    /// When `keep_icc` is false the source ICC profile is dropped (the `icc=strip` /
+    /// `IMAGE_STRIP_ICC` behaviour). EXIF/GPS metadata is never written, because encoding always
+    /// starts from the decoded pixel buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encode`] if encoding fails.
+    pub fn encode_with_icc(
+        &self,
+        format: Format,
+        quality: u8,
+        keep_icc: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let icc = if keep_icc {
+            self.icc_profile.as_deref()
+        } else {
+            None
+        };
+        self.driver
+            .encode_with_icc(&self.rgba, format, quality, icc)
     }
 
     /// Encodes the image using its currently selected format and quality.

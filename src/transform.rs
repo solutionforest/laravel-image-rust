@@ -529,15 +529,25 @@ impl Transform {
         self.quality
     }
 
-    /// Computes the pixel dimensions this transform will resize to, before any rotation, so a
-    /// driver can shrink-on-load. `None` when the transform only applies filters.
+    /// Computes the size this transform will resize to, expressed in the *decoded* image's frame
+    /// (before rotation), so a driver can shrink-on-load.
+    ///
+    /// Returns `None` when there is no resize, when an explicit `crop` is set (its rectangle is in
+    /// full-resolution source pixels), or for arbitrary-angle rotations (the canvas grows).
     #[must_use]
     pub(crate) fn decode_target(&self) -> Option<(u32, u32)> {
+        if self.crop.is_some() || !matches!(self.rotate, None | Some(0 | 90 | 180 | 270)) {
+            return None;
+        }
         let dpr = u32::from(self.dpr.unwrap_or(1));
         let width = self.width.map_or(0, |w| w.saturating_mul(dpr));
         let height = self.height.map_or(0, |h| h.saturating_mul(dpr));
         if width == 0 && height == 0 {
-            None
+            return None;
+        }
+        // A quarter turn swaps the axes between the decoded frame and the output frame.
+        if matches!(self.rotate, Some(90 | 270)) {
+            Some((height, width))
         } else {
             Some((width, height))
         }
@@ -843,8 +853,13 @@ impl Transform {
         // Right-angle rotations commute with resizing when the target dimensions are swapped for
         // 90/270, so run them after the resize on far fewer pixels. Arbitrary angles expand the
         // canvas, so they stay before the resize.
-        let right_angle = matches!(self.rotate, None | Some(0 | 90 | 180 | 270));
-        let swap_dims = matches!(self.rotate, Some(90 | 270));
+        //
+        // Only safe when the crop/padding anchor is centred: `pos=top` (or a focal point) is
+        // expressed in the rotated/flipped frame, so with a non-centre anchor the rotation and
+        // flip must happen first or `cover`/`contain` would keep the wrong edge.
+        let right_angle = self.position == Position::Center
+            && matches!(self.rotate, None | Some(0 | 90 | 180 | 270));
+        let swap_dims = right_angle && matches!(self.rotate, Some(90 | 270));
 
         // 1. Explicit pre-resize crop
         if let Some(rect) = self.crop {
@@ -1084,4 +1099,21 @@ fn percent_decode(input: &str) -> Result<String, Error> {
     }
     String::from_utf8(out)
         .map_err(|_| Error::InvalidParameter("parameter value is not valid UTF-8".to_owned()))
+}
+
+#[cfg(test)]
+mod decode_target_tests {
+    use super::Transform;
+
+    #[test]
+    fn decode_target_is_disabled_for_crop_and_arbitrary_rotation() {
+        let base = Transform::new().width(100).height(50);
+        assert_eq!(base.decode_target(), Some((100, 50)));
+        // Crop rectangles are in full-resolution source pixels.
+        assert_eq!(base.clone().crop(10, 10, 0, 0).decode_target(), None);
+        assert_eq!(base.clone().rotate(45).decode_target(), None);
+        // Quarter turns swap the axes into the decoded frame.
+        assert_eq!(base.clone().rotate(90).decode_target(), Some((50, 100)));
+        assert_eq!(base.rotate(180).decode_target(), Some((100, 50)));
+    }
 }

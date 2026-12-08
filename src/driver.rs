@@ -176,6 +176,22 @@ impl ImageDriver for PureRustDriver {
         let orientation = header.orientation().ok();
         drop(header);
 
+        // EXIF orientations 5-8 rotate a quarter turn after decode, so the target (expressed in
+        // the oriented frame) must be swapped into the stored frame before picking a DCT scale.
+        let (target_w, target_h) = if matches!(
+            orientation,
+            Some(
+                image::metadata::Orientation::Rotate90
+                    | image::metadata::Orientation::Rotate270
+                    | image::metadata::Orientation::Rotate90FlipH
+                    | image::metadata::Orientation::Rotate270FlipH
+            )
+        ) {
+            (target_h, target_w)
+        } else {
+            (target_w, target_h)
+        };
+
         if let Some(rgba) = decode_jpeg_scaled(bytes, src_w, src_h, target_w, target_h) {
             let mut dynamic = DynamicImage::ImageRgba8(rgba);
             if let Some(orientation) = orientation {

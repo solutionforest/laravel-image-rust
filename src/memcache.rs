@@ -131,6 +131,18 @@ pub(crate) fn put(limit: u64, key: &str, data: Bytes) {
     guard.put(key, data);
 }
 
+/// Empties the in-memory derivative and metadata caches (used by `image:clear`).
+pub(crate) fn clear() {
+    if let Some(cache) = CACHE.get() {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.items.clear();
+        guard.meta.clear();
+        guard.size = 0;
+    }
+}
+
 /// Returns cached `(size, last-modified)` for a source path, or `None` when disabled/expired.
 pub(crate) fn get_meta(limit: u64, key: &str) -> Option<(u64, u64)> {
     let cache = cache(limit)?;

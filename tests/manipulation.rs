@@ -787,3 +787,72 @@ fn exif_orientation_two_to_eight_is_applied() {
         assert_eq!(rotated.dimensions(), (10, 5), "orient={orient} rotated");
     }
 }
+
+/// 40x20 image: left half red, right half blue.
+fn split_red_blue() -> Image {
+    let mut canvas = image::RgbaImage::new(40, 20);
+    for (x, _, px) in canvas.enumerate_pixels_mut() {
+        *px = if x < 20 {
+            image::Rgba([255, 0, 0, 255])
+        } else {
+            image::Rgba([0, 0, 255, 255])
+        };
+    }
+    Image::from_rgba(canvas, Format::Png)
+}
+
+#[test]
+fn rotate_and_flip_with_anchor_match_rotate_first_reference() {
+    // `pos` is expressed in the rotated frame, so `rot=90&pos=top` must keep the edge that is on
+    // top *after* rotating (the original left/red half).
+    let out = Transform::new()
+        .width(10)
+        .height(10)
+        .fit(Fit::Cover)
+        .position(Position::Top)
+        .rotate(90)
+        .apply(split_red_blue());
+    let reference =
+        split_red_blue()
+            .rotate(90, Background::default())
+            .cover_at(10, 10, Position::Top);
+    assert_eq!(out.rgba().as_raw(), reference.rgba().as_raw());
+
+    // `flip=h&pos=left` keeps the left edge of the *flipped* image (the original blue half).
+    let flipped = Transform::new()
+        .width(10)
+        .height(20)
+        .fit(Fit::Cover)
+        .position(Position::Left)
+        .flip(Flip::Horizontal)
+        .apply(split_red_blue());
+    let reference = split_red_blue()
+        .flip(Flip::Horizontal)
+        .cover_at(10, 20, Position::Left);
+    assert_eq!(flipped.rgba().as_raw(), reference.rgba().as_raw());
+    assert_eq!(flipped.rgba().get_pixel(5, 10).0, [0, 0, 255, 255]);
+}
+
+#[test]
+fn shrink_on_load_respects_exif_quarter_turn() {
+    // Stored 800x400, EXIF orientation 6 -> displayed 400x800. A cover target of 200x100 in the
+    // displayed frame needs at least 200 displayed columns, i.e. a DCT scale of at most 1/2.
+    let mut canvas = image::RgbaImage::new(800, 400);
+    for (x, y, px) in canvas.enumerate_pixels_mut() {
+        *px = image::Rgba([(x % 256) as u8, (y % 256) as u8, 64, 255]);
+    }
+    let jpeg = Image::from_rgba(canvas, Format::Jpeg)
+        .to_jpg()
+        .quality(90)
+        .to_bytes()
+        .unwrap();
+    let rotated = inject_exif_orientation(&jpeg, 6);
+    let hinted =
+        Image::from_bytes_with_limit_and_hint(&rotated, u64::MAX, Some((200, 100))).unwrap();
+    let (w, h) = hinted.dimensions();
+    assert!(
+        w >= 200 && h >= 100,
+        "shrink-on-load overshot below the target: {w}x{h}"
+    );
+    assert!(h > w, "EXIF orientation must still be applied: {w}x{h}");
+}

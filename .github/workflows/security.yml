@@ -31,8 +31,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       # Library repositories do not commit Cargo.lock, but `cargo-audit` needs one.
       - run: cargo generate-lockfile
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      # Run cargo-audit directly instead of the wrapper action so no GitHub
+      # check-run API permission is required on push events.
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit

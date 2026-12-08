@@ -149,13 +149,13 @@
       "signature": "a9e5ab3fd030d47105cae2d29344a02e"
     },
     {
-      "name": "icc_keep_is_default",
+      "name": "icc_keep_explicit",
       "key": "another-secret-key",
       "path": "photos/hero.jpg",
       "normalized_path": "photos/hero.jpg",
       "input_query": "icc=keep",
-      "canonical_query": "",
-      "signature": "e6a184246a196b313d06a25e1abfb94f"
+      "canonical_query": "icc=keep",
+      "signature": "668123137e34d733036f573ddb15ea45"
     },
     {
       "name": "anim_first_gif",

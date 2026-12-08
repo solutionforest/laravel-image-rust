@@ -126,3 +126,86 @@ fn exif_gps_is_stripped_from_output() {
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
+
+/// Parses the ICC `desc` tag (`mluc` or ASCII `desc`) into a human-readable profile description.
+fn icc_description(icc: &[u8]) -> String {
+    if icc.len() < 132 {
+        return String::new();
+    }
+    let count = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    for i in 0..count {
+        let entry = 132 + i * 12;
+        if entry + 12 > icc.len() {
+            break;
+        }
+        if &icc[entry..entry + 4] != b"desc" {
+            continue;
+        }
+        let offset = u32::from_be_bytes(icc[entry + 4..entry + 8].try_into().unwrap()) as usize;
+        let size = u32::from_be_bytes(icc[entry + 8..entry + 12].try_into().unwrap()) as usize;
+        let end = offset.saturating_add(size).min(icc.len());
+        if offset >= end {
+            return String::new();
+        }
+        let tag = &icc[offset..end];
+        if tag.len() >= 28 && &tag[0..4] == b"mluc" {
+            let length = u32::from_be_bytes(tag[20..24].try_into().unwrap()) as usize;
+            let string_offset = u32::from_be_bytes(tag[24..28].try_into().unwrap()) as usize;
+            let text_end = string_offset.saturating_add(length).min(tag.len());
+            if string_offset < text_end {
+                let utf16: Vec<u16> = tag[string_offset..text_end]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_be_bytes(*c))
+                    .collect();
+                return String::from_utf16_lossy(&utf16);
+            }
+        } else if tag.len() >= 12 && &tag[0..4] == b"desc" {
+            let length = u32::from_be_bytes(tag[8..12].try_into().unwrap()) as usize;
+            let text_end = 12_usize.saturating_add(length).min(tag.len());
+            return String::from_utf8_lossy(&tag[12..text_end])
+                .trim_end_matches('\0')
+                .to_owned();
+        }
+    }
+    String::new()
+}
+
+#[test]
+fn display_p3_and_adobe_rgb_profiles_round_trip_with_description() {
+    let cases: [(&[u8], &str); 2] = [
+        (include_bytes!("fixtures/DisplayP3.icc"), "Display P3"),
+        (include_bytes!("fixtures/AdobeRGB1998.icc"), "Adobe RGB"),
+    ];
+    for (icc, expected) in cases {
+        let description = icc_description(icc);
+        assert!(
+            description.contains(expected),
+            "fixture description {description:?} should contain {expected:?}"
+        );
+
+        let source = Image::create_with_color(64, 48, laravel_image::Color::rgb(210, 140, 60))
+            .with_icc_profile(Some(icc.to_vec()))
+            .to_jpg()
+            .quality(90)
+            .to_bytes()
+            .expect("encode JPEG with profile");
+        let decoded = Image::from_bytes(&source).expect("decode JPEG with profile");
+        assert_eq!(decoded.icc_profile(), Some(icc));
+
+        let output = decoded
+            .resize(32, 24)
+            .to_jpg()
+            .quality(85)
+            .to_bytes()
+            .expect("re-encode resized JPEG");
+        let round_tripped = Image::from_bytes(&output).expect("decode round-tripped JPEG");
+        let profile = round_tripped.icc_profile().expect("ICC survives resize");
+        assert_eq!(profile, icc);
+        assert!(
+            icc_description(profile).contains(expected),
+            "{expected} description should survive the round-trip"
+        );
+    }
+}

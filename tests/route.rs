@@ -561,3 +561,136 @@ async fn animated_gif_frame_and_pixel_caps_return_422() {
         .await;
     app.get(&url_over_pixels).await.assert_status(422);
 }
+
+/// Rebuilds the animated WebP fixture with embedded ICC, EXIF (GPS) and XMP chunks.
+fn inject_webp_metadata(webp: &[u8], icc: &[u8]) -> Vec<u8> {
+    fn chunks(data: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut pos = 12;
+        while pos + 8 <= data.len() {
+            let mut fourcc = [0_u8; 4];
+            fourcc.copy_from_slice(&data[pos..pos + 4]);
+            let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let start = pos + 8;
+            out.push((fourcc, data[start..start + size].to_vec()));
+            pos = start + size + (size & 1);
+        }
+        out
+    }
+    fn push_chunk(out: &mut Vec<u8>, fourcc: [u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&fourcc);
+        out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0);
+        }
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF\0\0\0\0WEBP");
+    for (fourcc, mut payload) in chunks(webp) {
+        if &fourcc == b"VP8X" {
+            payload[0] |= 0x02 | 0x08 | 0x04 | 0x20; // animation, EXIF, XMP, ICC
+            push_chunk(&mut out, fourcc, &payload);
+            push_chunk(&mut out, *b"ICCP", icc);
+            push_chunk(&mut out, *b"EXIF", b"Exif\0\0GPS-latitude-51.5");
+            push_chunk(&mut out, *b"XMP ", b"<x:xmpmeta>gps</x:xmpmeta>");
+        } else {
+            push_chunk(&mut out, fourcc, &payload);
+        }
+    }
+    let size = u32::try_from(out.len() - 8).unwrap();
+    out[4..8].copy_from_slice(&size.to_le_bytes());
+    out
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[tokio::test]
+async fn animated_webp_passthrough_filters_metadata_and_resize_falls_back_to_gif() {
+    let base = include_bytes!("fixtures/animated.webp");
+    let icc = b"SFICC-animated-webp-profile".to_vec();
+    let webp = inject_webp_metadata(base, &icc);
+
+    let app = test_app(false).await;
+    let (identity, strip, resize, first) = app
+        .scope(async || {
+            let _fake = storage::fake("local");
+            storage::disk("local")
+                .expect("local disk")
+                .put("anim/sticker.webp", Bytes::from(webp.clone()))
+                .await
+                .expect("put animated webp");
+            (
+                url("anim/sticker.webp", &Transform::new()).expect("identity"),
+                url("anim/sticker.webp", &Transform::new().strip_icc(true)).expect("strip"),
+                url("anim/sticker.webp", &Transform::new().width(16)).expect("resize"),
+                url(
+                    "anim/sticker.webp",
+                    &Transform::new()
+                        .width(16)
+                        .format(Format::Gif)
+                        .animation(laravel_image::AnimationMode::First),
+                )
+                .expect("anim=first"),
+            )
+        })
+        .await;
+
+    // Identity pass-through keeps frames but drops EXIF/XMP; ICC is kept by default.
+    let res = app.get(&identity).await;
+    res.assert_ok();
+    assert_eq!(res.header("content-type"), Some("image/webp"));
+    let etag = res.header("etag").expect("etag").to_owned();
+    let key = etag.trim_start_matches("W/").trim_matches('"').to_owned();
+    for ext in ["webp", "gif"] {
+        let f = format!(".image-cache/anim/sticker.webp/{key}.{ext}");
+        let exists = app
+            .scope(async move || storage::disk("local").expect("d").get(&f).await.is_ok())
+            .await;
+        eprintln!("DEBUG ext={ext} exists={exists} etag={etag}");
+    }
+    let bytes = cached_derivative(&app, "anim/sticker.webp", &etag, "webp").await;
+    assert!(!contains_bytes(&bytes, b"EXIF"), "EXIF chunk stripped");
+    assert!(!contains_bytes(&bytes, b"XMP "), "XMP chunk stripped");
+    assert!(!contains_bytes(&bytes, b"GPS"), "GPS payload stripped");
+    assert!(contains_bytes(&bytes, b"ICCP"), "ICC kept by default");
+    assert!(contains_bytes(&bytes, b"ANIM"), "animation preserved");
+    assert!(contains_bytes(&bytes, b"ANMF"), "frame chunks preserved");
+
+    // icc=strip removes the ICCP chunk from the pass-through bytes.
+    let res = app.get(&strip).await;
+    res.assert_ok();
+    let etag = res.header("etag").expect("etag").to_owned();
+    let bytes = cached_derivative(&app, "anim/sticker.webp", &etag, "webp").await;
+    assert!(!contains_bytes(&bytes, b"ICCP"), "icc=strip removes ICCP");
+    assert!(!contains_bytes(&bytes, b"EXIF"), "EXIF still stripped");
+
+    // Negotiated/defaulted output for an animated source falls back to animated GIF.
+    let res = app.get(&resize).await;
+    res.assert_ok();
+    assert_eq!(res.header("content-type"), Some("image/gif"));
+    let etag = res.header("etag").expect("etag").to_owned();
+    let bytes = cached_derivative(&app, "anim/sticker.webp", &etag, "gif").await;
+    let frames = GifDecoder::new(Cursor::new(bytes))
+        .expect("decode fallback gif")
+        .into_frames()
+        .collect_frames()
+        .expect("frames");
+    assert_eq!(frames.len(), 4, "WebP frames preserved as GIF");
+    assert_eq!(frames[0].buffer().width(), 16, "frame resized");
+
+    // anim=first explicitly flattens to one frame.
+    let res = app.get(&first).await;
+    res.assert_ok();
+    let etag = res.header("etag").expect("etag").to_owned();
+    let bytes = cached_derivative(&app, "anim/sticker.webp", &etag, "gif").await;
+    let frames = GifDecoder::new(Cursor::new(bytes))
+        .expect("decode flat gif")
+        .into_frames()
+        .collect_frames()
+        .expect("frames");
+    assert_eq!(frames.len(), 1, "anim=first flattens");
+}

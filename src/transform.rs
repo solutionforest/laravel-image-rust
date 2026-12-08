@@ -580,6 +580,15 @@ impl Transform {
         self.format
     }
 
+    /// The explicitly requested fixed format (`fm=jpg`), or `None` when `fm` is absent or `auto`.
+    #[must_use]
+    pub const fn explicit_format(&self) -> Option<Format> {
+        match self.format {
+            Some(OutputFormat::Fixed(format)) => Some(format),
+            _ => None,
+        }
+    }
+
     /// Configured quality preference, if any.
     #[must_use]
     pub const fn output_quality(&self) -> Option<u8> {
@@ -624,7 +633,6 @@ impl Transform {
             && self.filters.is_empty()
             && self.format.is_none()
             && self.quality.is_none()
-            && self.strip_icc.is_none()
             && self.animation == AnimationMode::Auto
     }
 
@@ -743,8 +751,8 @@ impl Transform {
         if let Some(q) = self.quality {
             push("q", &q);
         }
-        if self.strip_icc == Some(true) {
-            push("icc", &"strip");
+        if let Some(strip) = self.strip_icc {
+            push("icc", if strip { &"strip" } else { &"keep" });
         }
         if let Some(anim) = self.animation.as_str() {
             push("anim", &anim);

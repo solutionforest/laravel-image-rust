@@ -3,6 +3,7 @@
 use std::io::Cursor;
 
 use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
+use image::codecs::webp::WebPDecoder;
 use image::metadata::LoopCount;
 use image::{AnimationDecoder, Frame};
 
@@ -164,14 +165,42 @@ pub(crate) fn transform_gif(
 ) -> Result<Vec<u8>, Error> {
     let decoder = GifDecoder::new(Cursor::new(bytes)).map_err(|e| Error::Decode(e.to_string()))?;
     let loop_count = decoder.loop_count();
-    let mut frames: Vec<Frame> = Vec::new();
-    let mut total_pixels: u64 = 0;
+    let frames = process_frames(decoder.into_frames(), transform, max_pixels, max_frames)?;
+    encode_gif(frames, loop_count)
+}
 
-    for frame in decoder.into_frames() {
+/// Decodes every animated WebP frame, applies the transform, and encodes an animated GIF.
+///
+/// Rust's pure WebP encoder only writes single frames, so an animated WebP source falls back to
+/// animated GIF output (rather than silently flattening).
+pub(crate) fn transform_webp_to_gif(
+    bytes: &[u8],
+    transform: &Transform,
+    max_pixels: u64,
+    max_frames: u32,
+) -> Result<Vec<u8>, Error> {
+    let decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(|e| Error::Decode(e.to_string()))?;
+    let loop_count = decoder.loop_count();
+    let frames = process_frames(decoder.into_frames(), transform, max_pixels, max_frames)?;
+    encode_gif(frames, loop_count)
+}
+
+fn process_frames<I>(
+    frames: I,
+    transform: &Transform,
+    max_pixels: u64,
+    max_frames: u32,
+) -> Result<Vec<Frame>, Error>
+where
+    I: Iterator<Item = image::ImageResult<Frame>>,
+{
+    let mut out: Vec<Frame> = Vec::new();
+    let mut total_pixels: u64 = 0;
+    for frame in frames {
         let frame = frame.map_err(|e| Error::Decode(e.to_string()))?;
-        if u32::try_from(frames.len()).unwrap_or(u32::MAX) >= max_frames {
+        if u32::try_from(out.len()).unwrap_or(u32::MAX) >= max_frames {
             return Err(Error::TooManyFrames {
-                frames: u32::try_from(frames.len()).unwrap_or(u32::MAX),
+                frames: u32::try_from(out.len()).unwrap_or(u32::MAX),
                 max_frames,
             });
         }
@@ -186,14 +215,22 @@ pub(crate) fn transform_gif(
         }
         let image = Image::from_rgba(frame.buffer().clone(), Format::Gif);
         let processed = transform.apply_with_limit(image, max_pixels)?;
-        frames.push(Frame::from_parts(
+        out.push(Frame::from_parts(
             processed.rgba().clone(),
             0,
             0,
             frame.delay(),
         ));
     }
+    Ok(out)
+}
 
+fn encode_gif(mut frames: Vec<Frame>, loop_count: LoopCount) -> Result<Vec<u8>, Error> {
+    if frames.is_empty() {
+        return Err(Error::Decode(
+            "animated image contained no frames".to_owned(),
+        ));
+    }
     if frames.len() > 1 {
         let repeat = match loop_count {
             LoopCount::Infinite => Repeat::Infinite,
@@ -201,7 +238,8 @@ pub(crate) fn transform_gif(
         };
         let mut out = Vec::new();
         {
-            let mut encoder = GifEncoder::new(&mut out);
+            // Speed 10 uses the fast NeuQuant path instead of the very slow speed 1 default.
+            let mut encoder = GifEncoder::new_with_speed(&mut out, 10);
             let _ = encoder.set_repeat(repeat);
             encoder
                 .encode_frames(frames)
@@ -218,4 +256,76 @@ pub(crate) fn transform_gif(
         Format::Gif,
     );
     image.encode(Format::Gif, 100)
+}
+
+/// Strips EXIF/XMP chunks from a WebP (always) and its ICC profile (`strip_icc`), updating the
+/// `VP8X` feature flags and RIFF size. Non-WebP input is returned unchanged.
+pub(crate) fn sanitize_webp(bytes: &[u8], strip_icc: bool) -> Vec<u8> {
+    let Some(chunks) = parse_riff_chunks(bytes) else {
+        return bytes.to_vec();
+    };
+    let has_exif_or_xmp = chunks
+        .iter()
+        .any(|(fourcc, _)| matches!(*fourcc, b"EXIF" | b"XMP "));
+    let has_icc = chunks.iter().any(|(fourcc, _)| *fourcc == b"ICCP");
+    if !(has_exif_or_xmp || strip_icc && has_icc) {
+        return bytes.to_vec();
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(b"WEBP");
+    for (fourcc, payload) in chunks {
+        if matches!(fourcc, b"EXIF" | b"XMP ") || (strip_icc && fourcc == b"ICCP".as_slice()) {
+            continue;
+        }
+        if fourcc == b"VP8X".as_slice() {
+            // Clear the EXIF (0x08) and XMP (0x04) flags, plus ICC (0x20) when stripping.
+            let mut patched = payload.to_vec();
+            if let Some(flags) = patched.first_mut() {
+                *flags &= !0x08;
+                *flags &= !0x04;
+                if strip_icc {
+                    *flags &= !0x20;
+                }
+            }
+            append_riff_chunk(&mut out, fourcc, &patched);
+        } else {
+            append_riff_chunk(&mut out, fourcc, payload);
+        }
+    }
+    let riff_size = u32::try_from(out.len().saturating_sub(8)).unwrap_or(u32::MAX);
+    out[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    out
+}
+
+fn parse_riff_chunks(bytes: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut chunks = Vec::new();
+    let mut pos = 12_usize;
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let start = pos.checked_add(8)?;
+        let end = start.checked_add(size)?;
+        if end > bytes.len() {
+            return None;
+        }
+        chunks.push((fourcc, &bytes[start..end]));
+        pos = end.checked_add(size & 1)?;
+    }
+    Some(chunks)
+}
+
+fn append_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8], payload: &[u8]) {
+    out.extend_from_slice(fourcc);
+    let size = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        out.push(0);
+    }
 }

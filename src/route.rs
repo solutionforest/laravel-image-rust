@@ -395,34 +395,57 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
 
     // Fetch the source first: I/O should not hold a CPU permit.
     let raw_bytes = source.get(&path).await.map_err(map_storage_error)?;
-
-    // Detect animation from the container header (no pixel work). An identity request for an
-    // animated source is served verbatim so stickers keep their frames; flipping to `anim=first`
-    // or requesting geometry takes the re-encode path below.
     let animation = crate::animation::detect(&raw_bytes);
-    if animation.animated
-        && transform.is_identity()
-        && !strip_icc
-        && output_format == animation.format
-    {
-        memcache::put(mem_limit, &cache_file, raw_bytes.clone());
-        let _ = cache.put(&cache_file, raw_bytes.clone()).await;
-        return Ok(cached_response(
-            raw_bytes,
-            output_format,
-            &key_hash,
-            &config,
-            max_age,
-            vary_accept,
-        ));
+    let animation_mode = transform.animation_mode();
+    let max_pixels = config.max_pixels;
+    let max_frames = config.max_frames;
+
+    // Decide the effective output format and processing path before touching pixels.
+    let mut serve_format = output_format;
+    let mut job = Job::Normal;
+    if animation.animated {
+        if transform.is_identity() {
+            // Metadata is filtered below; the animated container (and its frames) is preserved.
+            serve_format = animation.format;
+            job = Job::Passthrough;
+        } else if animation_mode == AnimationMode::Auto {
+            // Negotiated (`fm=auto`) or defaulted formats fall back to GIF so animated images
+            // never break; only an explicit non-animatable `fm=` is a client error.
+            serve_format = match (animation.format, transform.explicit_format()) {
+                (Format::Gif | Format::Webp, Some(Format::Gif) | None) => Format::Gif,
+                (src, Some(other)) => {
+                    return Err(Error::UnsupportedFormat(format!(
+                        "animated {src} cannot be encoded as {other}; add anim=first to flatten it"
+                    ))
+                    .into());
+                }
+                (src, None) => {
+                    return Err(Error::UnsupportedFormat(format!(
+                        "animated {src} is not supported; add anim=first to flatten it"
+                    ))
+                    .into());
+                }
+            };
+            job = match animation.format {
+                Format::Gif => Job::GifFrames,
+                Format::Webp => Job::WebpToGif,
+                src => {
+                    return Err(Error::UnsupportedFormat(format!(
+                        "animated {src} is not supported; add anim=first to flatten it"
+                    ))
+                    .into());
+                }
+            };
+        }
     }
 
-    // Reject over-budget animated sources before allocating per-frame buffers.
-    if animation.animated {
-        if animation.frames > config.max_frames {
+    // Reject over-budget animated sources before allocating per-frame buffers. Pass-through is
+    // exempt because it never decodes.
+    if matches!(job, Job::GifFrames | Job::WebpToGif) {
+        if animation.frames > max_frames {
             return Err(Error::TooManyFrames {
                 frames: animation.frames,
-                max_frames: config.max_frames,
+                max_frames,
             }
             .into());
         }
@@ -430,15 +453,70 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
             let total = u64::from(animation.width)
                 .saturating_mul(u64::from(animation.height))
                 .saturating_mul(u64::from(animation.frames));
-            if total > config.max_pixels {
+            if total > max_pixels {
                 return Err(Error::TooLarge {
                     width: animation.width,
                     height: animation.height,
-                    max_pixels: config.max_pixels,
+                    max_pixels,
                 }
                 .into());
             }
         }
+    }
+
+    // A negotiated/defaulted format can resolve to a different effective format for animation.
+    // Recompute the cache key/file so the bytes are stored and labelled under the real format.
+    let serve_hash = if serve_format == output_format {
+        key_hash.clone()
+    } else {
+        cache_hash(
+            &path,
+            source_size,
+            modified,
+            &transform,
+            serve_format,
+            output_quality,
+            strip_icc,
+        )
+    };
+    let serve_file = if serve_format == output_format {
+        cache_file.clone()
+    } else {
+        format!(
+            "{cache_root}/{path}/{serve_hash}.{}",
+            serve_format.extension()
+        )
+    };
+    if serve_hash != key_hash {
+        let meta = ResponseMeta {
+            format: serve_format,
+            key_hash: &serve_hash,
+            config: &config,
+            max_age,
+            vary_accept,
+        };
+        if let Some(response) = cached_derivative(&cache, mem_limit, &serve_file, &meta).await {
+            return Ok(response);
+        }
+    }
+
+    if job == Job::Passthrough {
+        // Strip EXIF/XMP (always) and ICC (when requested) from WebP; GIF has neither in practice.
+        let bytes = if animation.format == Format::Webp {
+            Bytes::from(crate::animation::sanitize_webp(&raw_bytes, strip_icc))
+        } else {
+            raw_bytes
+        };
+        memcache::put(mem_limit, &serve_file, bytes.clone());
+        let _ = cache.put(&serve_file, bytes.clone()).await;
+        return Ok(cached_response(
+            bytes,
+            serve_format,
+            &serve_hash,
+            &config,
+            max_age,
+            vary_accept,
+        ));
     }
 
     // Take the CPU permit only around decode/transform/encode.
@@ -447,46 +525,59 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         .await
         .map_err(|_| Error::Encode("image worker semaphore closed".to_owned()))?;
 
-    let max_pixels = config.max_pixels;
-    let max_frames = config.max_frames;
     let transform_clone = transform.clone();
     let decode_target = transform.decode_target();
-    let animation_mode = transform.animation_mode();
 
     let encoded = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, Error> {
-        if animation.animated && animation_mode == AnimationMode::Auto {
-            if animation.format == Format::Gif && output_format == Format::Gif {
-                return crate::animation::transform_gif(
-                    &raw_bytes,
-                    &transform_clone,
-                    max_pixels,
-                    max_frames,
-                );
+        match job {
+            Job::GifFrames => crate::animation::transform_gif(
+                &raw_bytes,
+                &transform_clone,
+                max_pixels,
+                max_frames,
+            ),
+            Job::WebpToGif => crate::animation::transform_webp_to_gif(
+                &raw_bytes,
+                &transform_clone,
+                max_pixels,
+                max_frames,
+            ),
+            Job::Normal | Job::Passthrough => {
+                let image =
+                    Image::from_bytes_with_limit_and_hint(&raw_bytes, max_pixels, decode_target)?;
+                let processed = transform_clone.apply_with_limit(image, max_pixels)?;
+                processed.encode_with_icc(serve_format, output_quality, !strip_icc)
             }
-            return Err(Error::UnsupportedFormat(format!(
-                "animated {} cannot be re-encoded as {}; add anim=first to flatten it",
-                animation.format, output_format
-            )));
         }
-        let image = Image::from_bytes_with_limit_and_hint(&raw_bytes, max_pixels, decode_target)?;
-        let processed = transform_clone.apply_with_limit(image, max_pixels)?;
-        processed.encode_with_icc(output_format, output_quality, !strip_icc)
     })
     .await
     .map_err(|e| Error::Encode(format!("image worker panicked: {e}")))??;
 
     let bytes = Bytes::from(encoded);
-    memcache::put(mem_limit, &cache_file, bytes.clone());
-    let _ = cache.put(&cache_file, bytes.clone()).await;
+    memcache::put(mem_limit, &serve_file, bytes.clone());
+    let _ = cache.put(&serve_file, bytes.clone()).await;
 
     Ok(cached_response(
         bytes,
-        output_format,
-        &key_hash,
+        serve_format,
+        &serve_hash,
         &config,
         max_age,
         vary_accept,
     ))
+}
+
+/// Work performed for one request after the source header has been inspected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Job {
+    /// No pixel work; metadata-filtered animated bytes are served verbatim.
+    Passthrough,
+    /// Frame-by-frame animated GIF resize.
+    GifFrames,
+    /// Animated WebP decoded and re-encoded as animated GIF.
+    WebpToGif,
+    /// Normal single-image decode/transform/encode.
+    Normal,
 }
 
 fn cached_response(

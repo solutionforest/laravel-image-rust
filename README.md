@@ -252,6 +252,12 @@ All settings load automatically from environment variables via Laravel Rust's `S
 | `IMAGE_STRIP_ICC` | `false` | Strip ICC colour profiles from output by default (override per link with `icc=keep`) |
 | `IMAGE_MAX_FRAMES` | `200` | Maximum frames decoded/resized for an animated GIF; more frames (or total pixels across frames above `IMAGE_MAX_PIXELS`) return `422` |
 
+### Metadata & animation limitations
+
+- EXIF/XMP is never re-encoded. Animated pass-through strips WebP `EXIF`/`XMP ` chunks and, with `icc=strip`, the `ICCP` chunk.
+- The pure-Rust AVIF encoder (and the optional `webp-lossy` C path) cannot embed an ICC profile, so `fm=auto` resolving to AVIF drops the profile. Prefer `fm=webp` / `fm=jpg` when colour fidelity matters, and use `icc=strip` when dropping is intentional.
+- Animated GIF and WebP sources are resized frame-by-frame. Rust re-encodes animated WebP sources as animated GIF because its pure WebP encoder is single-frame; use `anim=first` to flatten instead.
+
 ---
 
 ## Custom Drivers & Transformations

@@ -46,7 +46,8 @@ impl Color {
     ///
     /// Returns [`Error::InvalidParameter`] when the string is not 3, 4, 6, or 8 hex digits.
     pub fn from_hex(value: &str) -> Result<Self, Error> {
-        let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
+        let trimmed = value.trim();
+        let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
         match hex.len() {
             3 => {
                 let r = parse_hex_nibble(&hex[0..1])?;

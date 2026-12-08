@@ -988,15 +988,18 @@ pub(crate) fn scaled_size(
 
 pub(crate) fn resize_rgba(src: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
     let (src_w, src_h) = src.dimensions();
-    let src_view = FirImageRef::new(src_w, src_h, src.as_raw(), PixelType::U8x4)
-        .expect("valid RGBA source buffer");
+    let Ok(src_view) = FirImageRef::new(src_w, src_h, src.as_raw(), PixelType::U8x4) else {
+        return src.clone();
+    };
     let mut dst_view = FirImage::new(dst_w, dst_h, PixelType::U8x4);
     let mut resizer = Resizer::new();
     let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
-    resizer
-        .resize(&src_view, &mut dst_view, &opts)
-        .expect("matching RGBA pixel types");
-    RgbaImage::from_raw(dst_w, dst_h, dst_view.into_vec()).expect("valid destination dimensions")
+    if resizer.resize(&src_view, &mut dst_view, &opts).is_err() {
+        return image::imageops::resize(src, dst_w, dst_h, image::imageops::FilterType::Lanczos3);
+    }
+    RgbaImage::from_raw(dst_w, dst_h, dst_view.into_vec()).unwrap_or_else(|| {
+        image::imageops::resize(src, dst_w, dst_h, image::imageops::FilterType::Lanczos3)
+    })
 }
 
 fn crop_rgba(src: &RgbaImage, width: u32, height: u32, x: u32, y: u32) -> RgbaImage {
@@ -1035,13 +1038,13 @@ fn blit_alpha(base: &mut RgbaImage, overlay: &RgbaImage, ox: i64, oy: i64, opaci
             let dst = base.get_pixel_mut(dx as u32, dy as u32);
             let Rgba([dr, dg, db, da]) = *dst;
             let dst_a = f32::from(da) / 255.0;
-            let out_a = alpha + dst_a * (1.0 - alpha);
+            let out_a = dst_a.mul_add(1.0 - alpha, alpha);
             if out_a <= 0.0 {
                 *dst = Rgba([0, 0, 0, 0]);
                 continue;
             }
             let blend = |s: u8, d: u8| -> u8 {
-                ((f32::from(s) * alpha + f32::from(d) * dst_a * (1.0 - alpha)) / out_a)
+                ((f32::from(d) * dst_a).mul_add(1.0 - alpha, f32::from(s) * alpha) / out_a)
                     .round()
                     .clamp(0.0, 255.0) as u8
             };
@@ -1061,8 +1064,14 @@ fn rotate_arbitrary(src: &RgbaImage, degrees: f64, bg: Color) -> RgbaImage {
     let cos = rad.cos();
     let sin = rad.sin();
 
-    let new_w = ((f64::from(sw) * cos.abs() + f64::from(sh) * sin.abs()).ceil() as u32).max(1);
-    let new_h = ((f64::from(sw) * sin.abs() + f64::from(sh) * cos.abs()).ceil() as u32).max(1);
+    let new_w = (f64::from(sh)
+        .mul_add(sin.abs(), f64::from(sw) * cos.abs())
+        .ceil() as u32)
+        .max(1);
+    let new_h = (f64::from(sh)
+        .mul_add(cos.abs(), f64::from(sw) * sin.abs())
+        .ceil() as u32)
+        .max(1);
 
     let scx = (f64::from(sw) - 1.0) / 2.0;
     let scy = (f64::from(sh) - 1.0) / 2.0;
@@ -1077,8 +1086,8 @@ fn rotate_arbitrary(src: &RgbaImage, degrees: f64, bg: Color) -> RgbaImage {
         for dx in 0..new_w {
             let rx = f64::from(dx) - dcx;
             // Inverse rotation (clockwise screen coords)
-            let sx = rx * cos + ry * sin + scx;
-            let sy = -rx * sin + ry * cos + scy;
+            let sx = ry.mul_add(sin, rx * cos) + scx;
+            let sy = ry.mul_add(cos, -rx * sin) + scy;
             if sx >= 0.0 && sy >= 0.0 && sx <= f64::from(sw - 1) && sy <= f64::from(sh - 1) {
                 out.put_pixel(dx, dy, sample_bilinear(src, sx, sy));
             }
@@ -1103,9 +1112,9 @@ fn sample_bilinear(src: &RgbaImage, x: f64, y: f64) -> Rgba<u8> {
 
     let mut px = [0u8; 4];
     for c in 0..4 {
-        let top = f64::from(p00[c]) * (1.0 - tx) + f64::from(p10[c]) * tx;
-        let bot = f64::from(p01[c]) * (1.0 - tx) + f64::from(p11[c]) * tx;
-        px[c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+        let top = f64::from(p10[c]).mul_add(tx, f64::from(p00[c]) * (1.0 - tx));
+        let bot = f64::from(p11[c]).mul_add(tx, f64::from(p01[c]) * (1.0 - tx));
+        px[c] = bot.mul_add(ty, top * (1.0 - ty)).round().clamp(0.0, 255.0) as u8;
     }
     Rgba(px)
 }

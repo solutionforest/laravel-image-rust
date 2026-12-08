@@ -1,41 +1,237 @@
-//! Unit & integration tests for fluent manipulation, filters, formats, limits, and extensibility.
+//! Unit & integration tests for fluent manipulation, filters, formats, limits, config, and extensibility.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::str::FromStr;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use laravel_image::{
-    Background, Color, DecodedImage, Error, Filter, Fit, Flip, Format, Image, ImageDriver,
-    OutputFormat, Position, PureRustDriver, Transform, Transformation,
+    Background, Color, CropRect, DecodedImage, Error, Filter, Fit, Flip, Format, Image,
+    ImageConfig, ImageDriver, OutputFormat, Position, PureRustDriver, Transform, Transformation,
+    normalize_path, sign, signed_url, verify,
 };
+
+fn default_config() -> ImageConfig {
+    ImageConfig {
+        max_pixels: 40_000_000,
+        max_dimension: 4000,
+        quality: 80,
+        format: None,
+        sign_key: Some("secret-key".to_owned()),
+        source_disk: None,
+        cache_disk: None,
+        cache_path: ".image-cache".to_owned(),
+        max_age: 31_536_000,
+        private: false,
+        route: "/img".to_owned(),
+    }
+}
+
+#[test]
+fn color_and_background_parsing_formatting_and_dominant_color() {
+    assert_eq!(
+        Color::from_hex("#abc").unwrap(),
+        Color::rgb(0xaa, 0xbb, 0xcc)
+    );
+    assert_eq!(
+        Color::from_hex("abcd").unwrap(),
+        Color::rgba(0xaa, 0xbb, 0xcc, 0xdd)
+    );
+    assert_eq!(
+        Color::from_hex("#112233").unwrap(),
+        Color::rgb(0x11, 0x22, 0x33)
+    );
+    assert_eq!(
+        Color::from_hex("11223380").unwrap(),
+        Color::rgba(0x11, 0x22, 0x33, 0x80)
+    );
+    assert_eq!(Color::rgb(0x11, 0x22, 0x33).to_hex(), "#112233");
+    assert_eq!(Color::rgb(0x11, 0x22, 0x33).to_query_hex(), "112233");
+    assert_eq!(Color::rgba(0x11, 0x22, 0x33, 0x80).to_hex(), "#11223380");
+    assert_eq!(
+        Color::rgba(0x11, 0x22, 0x33, 0x80).to_query_hex(),
+        "11223380"
+    );
+    assert_eq!(format!("{}", Color::WHITE), "#ffffff");
+    assert_eq!(Color::from_str("#000").unwrap(), Color::BLACK);
+
+    assert!(Color::from_hex("").is_err());
+    assert!(Color::from_hex("#12").is_err());
+    assert!(Color::from_hex("#12345").is_err());
+    assert!(Color::from_hex("#zzzzzz").is_err());
+
+    assert_eq!(
+        Background::from_str("dominant").unwrap(),
+        Background::Dominant
+    );
+    assert_eq!(
+        Background::from_str("DOMINANT").unwrap(),
+        Background::Dominant
+    );
+    assert_eq!(
+        Background::from_str("transparent").unwrap(),
+        Background::Color(Color::TRANSPARENT)
+    );
+    assert_eq!(
+        Background::from_str("#ff00aa").unwrap(),
+        Background::from(Color::rgb(0xff, 0x00, 0xaa))
+    );
+    assert_eq!(format!("{}", Background::Dominant), "dominant");
+    assert_eq!(format!("{}", Background::Color(Color::WHITE)), "ffffff");
+    assert!(Background::from_str("not-a-color").is_err());
+
+    // Fully transparent image falls back to black dominant color.
+    let transparent = Image::create(16, 16);
+    assert_eq!(transparent.dominant_color(), Color::BLACK);
+
+    // Large image (> 65,536 px) exercises subsampling path.
+    let large = Image::create_with_color(300, 300, Color::rgb(12, 34, 56));
+    assert_eq!(large.dominant_color(), Color::rgb(12, 34, 56));
+}
+
+#[test]
+fn format_position_flip_fit_filter_and_crop_parsing() {
+    assert_eq!(Format::from_str("jpeg").unwrap(), Format::Jpeg);
+    assert_eq!(Format::from_str("jpe").unwrap(), Format::Jpeg);
+    assert_eq!(Format::from_str("jfif").unwrap(), Format::Jpeg);
+    assert_eq!(Format::from_str("PNG").unwrap(), Format::Png);
+    assert_eq!(Format::from_str("webp").unwrap(), Format::Webp);
+    assert_eq!(Format::from_str("avif").unwrap(), Format::Avif);
+    assert_eq!(Format::from_str("gif").unwrap(), Format::Gif);
+    assert_eq!(Format::from_str("bmp").unwrap(), Format::Bmp);
+    assert!(Format::from_str("tiff").is_err());
+
+    assert_eq!(Format::from_path("a/b/photo.JPEG"), Some(Format::Jpeg));
+    assert_eq!(Format::from_path("noext"), None);
+    assert_eq!(Format::Webp.mime_type(), "image/webp");
+    assert_eq!(Format::Avif.extension(), "avif");
+    assert_eq!(format!("{}", Format::Jpeg), "jpg");
+
+    assert_eq!(OutputFormat::from_str("auto").unwrap(), OutputFormat::Auto);
+    assert_eq!(
+        OutputFormat::from_str("webp").unwrap(),
+        OutputFormat::Fixed(Format::Webp)
+    );
+    assert_eq!(format!("{}", OutputFormat::Auto), "auto");
+    assert_eq!(format!("{}", OutputFormat::from(Format::Png)), "png");
+    assert!(OutputFormat::from_str("invalid").is_err());
+
+    for (raw, expected) in [
+        ("center", Position::Center),
+        ("top", Position::Top),
+        ("bottom", Position::Bottom),
+        ("left", Position::Left),
+        ("right", Position::Right),
+        ("top-left", Position::TopLeft),
+        ("top-right", Position::TopRight),
+        ("bottom-left", Position::BottomLeft),
+        ("bottom-right", Position::BottomRight),
+    ] {
+        let parsed = Position::from_str(raw).unwrap();
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.to_string(), raw);
+        let (rx, ry) = parsed.ratios();
+        assert!((0.0..=1.0).contains(&rx) && (0.0..=1.0).contains(&ry));
+    }
+    let focal = Position::from_str("0.25,0.75").unwrap();
+    assert_eq!(focal, Position::focal(0.25, 0.75));
+    assert_eq!(focal.to_string(), "0.25,0.75");
+    assert!(Position::from_str("1.5,0.5").is_err());
+    assert!(Position::from_str("-0.1,0.5").is_err());
+    assert!(Position::from_str("bogus").is_err());
+    assert!(Position::from_str("abc,0.5").is_err());
+
+    assert_eq!(Flip::from_str("horizontal").unwrap(), Flip::Horizontal);
+    assert_eq!(Flip::from_str("vertical").unwrap(), Flip::Vertical);
+    assert_eq!(Flip::from_str("both").unwrap(), Flip::Both);
+    assert_eq!(Flip::from_str("vh").unwrap(), Flip::Both);
+    assert_eq!(Flip::Both.to_string(), "hv");
+    assert!(Flip::from_str("diagonal").is_err());
+
+    for (raw, expected) in [
+        ("resize", Fit::Resize),
+        ("scale", Fit::Scale),
+        ("scale-down", Fit::ScaleDown),
+        ("cover", Fit::Cover),
+        ("contain", Fit::Contain),
+    ] {
+        assert_eq!(Fit::from_str(raw).unwrap(), expected);
+        assert_eq!(expected.to_string(), raw);
+    }
+    assert!(Fit::from_str("stretch").is_err());
+
+    assert_eq!(Filter::from_str("greyscale").unwrap(), Filter::Grayscale);
+    assert_eq!(Filter::from_str("negative").unwrap(), Filter::Invert);
+    assert_eq!(Filter::Noir.to_string(), "noir");
+    assert!(Filter::from_str("sepia2").is_err());
+
+    let crop = CropRect::from_str("100,80,10,20").unwrap();
+    assert_eq!(crop.to_string(), "100,80,10,20");
+    assert!(CropRect::from_str("0,80,10,20").is_err());
+    assert!(CropRect::from_str("100,0,10,20").is_err());
+    assert!(CropRect::from_str("100,80,10").is_err());
+    assert!(CropRect::from_str("100,80,-1,0").is_err());
+}
 
 #[test]
 fn fluent_resize_crop_cover_contain_and_dominant_color() {
     let img = Image::create_with_color(200, 100, Color::rgb(40, 120, 200));
     assert_eq!(img.dominant_color(), Color::rgb(40, 120, 200));
+    assert_eq!(img.width(), 200);
+    assert_eq!(img.height(), 100);
+    assert_eq!(img.mime_type(), "image/png");
+    assert_eq!(img.extension(), "png");
 
     let resized = img.clone().resize(80, 80);
     assert_eq!(resized.dimensions(), (80, 80));
 
+    let same_size = img.clone().resize(200, 100);
+    assert_eq!(same_size.dimensions(), (200, 100));
+
     let scaled = img.clone().scale(Some(100), None);
     assert_eq!(scaled.dimensions(), (100, 50));
+
+    let scaled_h = img.clone().scale(None, Some(200));
+    assert_eq!(scaled_h.dimensions(), (400, 200));
+
+    let scaled_both = img.clone().scale(Some(100), Some(100));
+    assert_eq!(scaled_both.dimensions(), (100, 50));
+
+    let scaled_none = img.clone().scale(None, None);
+    assert_eq!(scaled_none.dimensions(), (200, 100));
 
     let scaled_down_noop = img.clone().scale_down(Some(500), None);
     assert_eq!(scaled_down_noop.dimensions(), (200, 100));
 
-    let covered = img.clone().cover_at(100, 100, Position::focal(0.25, 0.75));
+    let covered = img.clone().cover(100, 100);
     assert_eq!(covered.dimensions(), (100, 100));
+
+    let covered_focal = img.clone().cover_at(100, 100, Position::focal(0.25, 0.75));
+    assert_eq!(covered_focal.dimensions(), (100, 100));
 
     let contained = img.clone().contain(100, 100, Background::Dominant);
     assert_eq!(contained.dimensions(), (100, 100));
-    // Padding row at top should have the dominant color.
     assert_eq!(contained.rgba().get_pixel(0, 0).0, [40, 120, 200, 255]);
 
-    let cropped = img.crop(60, 40, 20, 10);
+    let contained_pos =
+        img.clone()
+            .contain_at(200, 200, Position::TopLeft, Background::Color(Color::WHITE));
+    assert_eq!(contained_pos.dimensions(), (200, 200));
+    assert_eq!(
+        contained_pos.rgba().get_pixel(199, 199).0,
+        [255, 255, 255, 255]
+    );
+
+    let cropped = img.clone().crop(60, 40, 20, 10);
     assert_eq!(cropped.dimensions(), (60, 40));
+
+    // Out-of-bounds crop clamps cleanly without panicking.
+    let clamped_crop = img.crop(999, 999, 190, 90);
+    assert_eq!(clamped_crop.dimensions(), (10, 10));
 }
 
 #[test]
-fn filters_and_adjustments_modify_pixels_predictably() {
-    // Build a two-tone image with an edge so sharpen/blur/contrast all have measurable effect.
+fn filters_adjustments_noops_and_watermark_placement() {
     let mut img = Image::create_with_color(32, 32, Color::rgb(60, 120, 180));
     let overlay = Image::create_with_color(16, 32, Color::rgb(200, 80, 60));
     img = img.place(&overlay, Position::TopRight, 0, 0, 100);
@@ -43,10 +239,32 @@ fn filters_and_adjustments_modify_pixels_predictably() {
     let orig_px = img.rgba().get_pixel(4, 4).0;
     assert_eq!(orig_px, [60, 120, 180, 255]);
 
-    let gray = img.clone().grayscale();
+    // No-op paths preserve pixel data identically.
+    let noop = img
+        .clone()
+        .orient()
+        .brightness(0)
+        .contrast(0)
+        .gamma(1.0)
+        .saturation(0)
+        .blur(0)
+        .sharpen(0)
+        .pixelate(1)
+        .colorize(0, 0, 0)
+        .rotate(0, Background::Dominant);
+    assert_eq!(noop.rgba().as_raw(), img.rgba().as_raw());
+
+    let gray = img.clone().greyscale();
     let gpx = gray.rgba().get_pixel(4, 4).0;
     assert_eq!(gpx[0], gpx[1]);
     assert_eq!(gpx[1], gpx[2]);
+
+    let sep = img.clone().sepia();
+    assert_ne!(sep.rgba().get_pixel(4, 4).0, orig_px);
+
+    let col = img.clone().colorize(20, -10, 5);
+    assert!(col.rgba().get_pixel(4, 4).0[0] > orig_px[0]);
+    assert!(col.rgba().get_pixel(4, 4).0[1] < orig_px[1]);
 
     let inv = img.clone().invert();
     assert_eq!(inv.rgba().get_pixel(4, 4).0, [195, 135, 75, 255]);
@@ -65,7 +283,6 @@ fn filters_and_adjustments_modify_pixels_predictably() {
     assert!((i16::from(dpx[0]) - i16::from(dpx[1])).abs() <= 1);
 
     let blurred = img.clone().blur(10);
-    // Edge pixel x=15 should now be blended with the right half.
     assert!(blurred.rgba().get_pixel(15, 16).0[0] > 60);
 
     let sharp = img.clone().sharpen(40);
@@ -73,6 +290,16 @@ fn filters_and_adjustments_modify_pixels_predictably() {
 
     let pix = img.clone().pixelate(8);
     assert_eq!(pix.dimensions(), (32, 32));
+
+    // Semi-transparent watermark placement at bottom-right with offset & zero opacity.
+    let badge = Image::create_with_color(8, 8, Color::rgba(255, 255, 255, 128));
+    let stamped = img.clone().place(&badge, Position::BottomRight, 2, 2, 50);
+    assert_ne!(
+        stamped.rgba().get_pixel(26, 26).0,
+        img.rgba().get_pixel(26, 26).0
+    );
+    let zero_op = img.clone().place(&badge, Position::Center, 0, 0, 0);
+    assert_eq!(zero_op.rgba().as_raw(), img.rgba().as_raw());
 
     for preset in [
         Filter::Grayscale,
@@ -91,10 +318,24 @@ fn filters_and_adjustments_modify_pixels_predictably() {
 }
 
 #[test]
-fn rotation_flip_conditional_and_formats_roundtrip() {
+fn rotation_flip_conditional_formats_and_disk_io_roundtrip() {
     let img = Image::create_with_color(40, 20, Color::rgb(10, 200, 100));
-    let rot90 = img.clone().rotate(90, Background::Dominant);
-    assert_eq!(rot90.dimensions(), (20, 40));
+    assert_eq!(
+        img.clone().rotate(90, Background::Dominant).dimensions(),
+        (20, 40)
+    );
+    assert_eq!(
+        img.clone().rotate(180, Background::Dominant).dimensions(),
+        (40, 20)
+    );
+    assert_eq!(
+        img.clone().rotate(270, Background::Dominant).dimensions(),
+        (20, 40)
+    );
+    assert_eq!(
+        img.clone().rotate(-90, Background::Dominant).dimensions(),
+        (20, 40)
+    );
 
     let rot45 = img.clone().rotate(45, Background::Color(Color::WHITE));
     assert!(rot45.width() > 40 && rot45.height() > 20);
@@ -102,7 +343,9 @@ fn rotation_flip_conditional_and_formats_roundtrip() {
     let cond = img
         .clone()
         .when(true, |i| i.flip(Flip::Horizontal))
-        .unless(true, |i| i.resize(10, 10));
+        .when(false, |i| i.resize(5, 5))
+        .unless(true, |i| i.resize(10, 10))
+        .unless(false, |i| i.flip(Flip::Both));
     assert_eq!(cond.dimensions(), (40, 20));
 
     for fmt in [
@@ -113,19 +356,68 @@ fn rotation_flip_conditional_and_formats_roundtrip() {
         Format::Bmp,
     ] {
         let bytes = img.clone().optimize(fmt, 85).to_bytes().expect("encode ok");
-        let decoded = Image::from_bytes(&bytes).expect("decode ok");
+        let (dw, dh) = PureRustDriver
+            .dimensions(&bytes)
+            .expect("header dimensions");
+        assert_eq!((dw, dh), (40, 20));
+        let decoded = Image::read(&bytes).expect("decode ok");
         assert_eq!(decoded.dimensions(), (40, 20));
         assert_eq!(decoded.format(), fmt);
     }
 
-    let uri = img.clone().to_png().to_data_uri().expect("data uri");
+    // Pure-Rust AVIF encoder produces a valid ISOBMFF `ftypavif` container.
+    let avif_bytes = img
+        .clone()
+        .to_avif()
+        .quality(70)
+        .to_bytes()
+        .expect("encode avif");
+    assert!(avif_bytes.len() > 16);
+    assert!(avif_bytes.windows(8).any(|w| w == b"ftypavif"));
+
+    // Format setters & JPEG alpha flattening.
+    let semi = Image::create_with_color(10, 10, Color::rgba(200, 0, 0, 128));
+    let jpg = semi.to_jpeg().quality(75).to_bytes().unwrap();
+    assert!(jpg.len() > 2);
+    assert_eq!(Image::create(4, 4).to_webp().format(), Format::Webp);
+    assert_eq!(Image::create(4, 4).to_gif().format(), Format::Gif);
+    assert_eq!(Image::create(4, 4).to_avif().format(), Format::Avif);
+    assert_eq!(Image::create(4, 4).to_bmp().format(), Format::Bmp);
+
+    // Base64 raw + data URI + invalid payloads.
+    let raw_b64 = img.clone().to_png().to_base64().unwrap();
+    assert_eq!(Image::from_base64(&raw_b64).unwrap().dimensions(), (40, 20));
+    let uri = img.clone().to_png().to_data_uri().unwrap();
     assert!(uri.starts_with("data:image/png;base64,"));
-    let from_uri = Image::from_base64(&uri).expect("decode data uri");
-    assert_eq!(from_uri.dimensions(), (40, 20));
+    assert_eq!(Image::from_base64(&uri).unwrap().dimensions(), (40, 20));
+    assert!(matches!(
+        Image::from_base64("!!!not-b64!!!"),
+        Err(Error::Decode(_))
+    ));
+    assert!(matches!(
+        Image::from_bytes(b"not an image"),
+        Err(Error::UnsupportedFormat(_))
+    ));
+    assert!(matches!(
+        PureRustDriver.dimensions(b"garbage"),
+        Err(Error::UnsupportedFormat(_))
+    ));
+
+    // Save & from_path roundtrip in unique temp path.
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_file = std::env::temp_dir().join(format!("laravel-image-rust-test-{stamp}.png"));
+    img.save(&temp_file).unwrap();
+    let loaded = Image::from_path(&temp_file).unwrap();
+    assert_eq!(loaded.dimensions(), (40, 20));
+    let _ = std::fs::remove_file(&temp_file);
+    assert!(matches!(Image::from_path(&temp_file), Err(Error::Io(_))));
 }
 
 #[test]
-fn enforces_pixel_limit_before_decoding() {
+fn enforces_pixel_limit_before_decoding_and_during_transform() {
     let png = Image::create_with_color(100, 100, Color::BLACK)
         .to_png()
         .to_bytes()
@@ -139,6 +431,11 @@ fn enforces_pixel_limit_before_decoding() {
             max_pixels: 5_000
         }
     ));
+
+    let img = Image::create_with_color(10, 10, Color::BLACK);
+    let upscale = Transform::new().width(100).height(100).fit(Fit::Resize);
+    let err = upscale.apply_with_limit(img, 5_000).unwrap_err();
+    assert!(matches!(err, Error::TooLarge { .. }));
 }
 
 #[derive(Debug)]
@@ -184,6 +481,11 @@ fn supports_custom_transformations_and_drivers() {
     assert_eq!(img.rgba().get_pixel(0, 0).0, [255, 20, 30, 255]);
     let encoded = img.to_png().to_bytes().expect("custom driver encode");
     assert!(encoded.len() > 8);
+
+    let decoded =
+        Image::from_bytes_with_driver(&encoded, 10_000, Arc::new(CountingDriver(PureRustDriver)))
+            .expect("custom driver decode");
+    assert_eq!(decoded.dimensions(), (16, 16));
 }
 
 #[test]
@@ -204,26 +506,153 @@ fn accept_header_format_negotiation() {
         OutputFormat::Auto.resolve(Some("text/html,*/*"), Format::Png),
         Format::Png
     );
+    assert_eq!(OutputFormat::Auto.resolve(None, Format::Gif), Format::Gif);
+    assert_eq!(
+        OutputFormat::Fixed(Format::Bmp).resolve(Some("image/avif"), Format::Jpeg),
+        Format::Bmp
+    );
 }
 
 #[test]
-fn transform_builder_and_strict_parser_validation() {
-    let t = Transform::new()
+fn transform_builder_parser_validation_signing_and_paths() {
+    let full = Transform::new()
         .width(300)
         .height(200)
-        .fit(Fit::Cover)
+        .dpr(2)
+        .fit(Fit::Contain)
+        .position(Position::TopLeft)
+        .crop(100, 80, 5, 5)
+        .background(Background::Dominant)
+        .rotate(-90)
+        .flip(Flip::Horizontal)
         .sharpen(20)
         .contrast(15)
+        .brightness(-10)
+        .gamma(1.25)
+        .saturation(30)
+        .blur(5)
+        .pixelate(4)
         .filter(Filter::Warm)
+        .filter(Filter::Warm) // duplicate deduplicated
+        .filter(Filter::Noir)
         .auto_format()
         .quality(82);
 
-    let out = t.apply(Image::create_with_color(600, 400, Color::rgb(80, 90, 100)));
-    assert_eq!(out.dimensions(), (300, 200));
+    let q = full.query();
+    let (reparsed, sig) = Transform::parse(&q).unwrap();
+    assert!(sig.is_none());
+    assert_eq!(reparsed, full);
 
-    assert!(Transform::parse("unknown=1").is_err());
-    assert!(Transform::parse("w=100&w=200").is_err());
-    assert!(Transform::parse("dpr=5").is_err());
-    assert!(Transform::parse("sharpen=101").is_err());
-    assert!(Transform::parse("contrast=120").is_err());
+    // Percent-encoded values (`%2C` comma) parse identically.
+    let (pct, _) = Transform::parse("pos=0.50%2C0.30&filter=warm%2Cnoir").unwrap();
+    assert_eq!(pct.query(), "pos=0.50,0.30&filter=warm,noir");
+
+    // Apply all operations through pipeline.
+    let out = full.apply(Image::create_with_color(600, 400, Color::rgb(80, 90, 100)));
+    assert_eq!(out.dimensions(), (600, 400));
+
+    // Empty query is identity.
+    let (empty, _) = Transform::parse("").unwrap();
+    assert_eq!(empty.query(), "");
+
+    // Signed URL with & without query + long (>64-byte) HMAC key exercises SHA-256 key hashing path.
+    let long_key = "k".repeat(100);
+    let url_empty = signed_url("/img/", &long_key, "/photos/a.jpg", &empty).unwrap();
+    assert!(url_empty.starts_with("/img/photos/a.jpg?s="));
+    let long_sig = sign(&long_key, "photos/a.jpg", &full);
+    assert!(verify(&long_key, "photos/a.jpg", &full, &long_sig));
+    assert!(!verify(&long_key, "photos/a.jpg", &full, "short"));
+    assert!(!verify(&long_key, "photos/a.jpg", &full, &"z".repeat(32)));
+
+    // Strict parser rejection cases.
+    for bad in [
+        "unknown=1",
+        "w=100&w=200",
+        "w=0",
+        "h=0",
+        "dpr=0",
+        "dpr=5",
+        "rot=360",
+        "rot=-360",
+        "sharpen=0",
+        "sharpen=101",
+        "contrast=120",
+        "brightness=-120",
+        "gamma=0.05",
+        "gamma=11.0",
+        "saturation=101",
+        "blur=0",
+        "blur=101",
+        "pixelate=0",
+        "pixelate=101",
+        "filter=warm,",
+        "q=0",
+        "q=101",
+        "barekey",
+        "w=%ZZ",
+        "w=%2",
+    ] {
+        assert!(Transform::parse(bad).is_err(), "expected error for `{bad}`");
+    }
+
+    // Config validation & Transform::validate guardrails.
+    assert_config_and_path_validation();
+}
+
+fn assert_config_and_path_validation() {
+    let cfg = default_config();
+    assert!(cfg.validate().is_ok());
+    assert!(format!("{cfg:?}").contains("[redacted]"));
+    assert!(!format!("{cfg:?}").contains("secret-key"));
+
+    assert!(Transform::new().width(5000).validate(&cfg).is_err());
+    assert!(Transform::new().height(5000).validate(&cfg).is_err());
+    assert!(
+        Transform::new()
+            .width(u32::MAX)
+            .dpr(2)
+            .validate(&cfg)
+            .is_err()
+    );
+    assert!(Transform::new().quality(101).validate(&cfg).is_err());
+
+    let mut tight = cfg;
+    tight.max_pixels = 10_000;
+    assert!(matches!(
+        Transform::new().width(200).height(200).validate(&tight),
+        Err(Error::TooLarge { .. })
+    ));
+
+    // Path normalization traversal guards.
+    assert_eq!(
+        normalize_path("/photos/hero.jpg").unwrap(),
+        "photos/hero.jpg"
+    );
+    for bad_path in ["", "/", "../secret", "a/../b", "a/./b", "a//b", r"a\b"] {
+        assert!(
+            normalize_path(bad_path).is_err(),
+            "expected path error for `{bad_path}`"
+        );
+    }
+
+    // ImageConfig::validate rejection branches.
+    let mut bad_cfg = default_config();
+    bad_cfg.max_pixels = 0;
+    assert!(bad_cfg.validate().is_err());
+
+    let mut bad_cfg = default_config();
+    bad_cfg.max_dimension = 0;
+    assert!(bad_cfg.validate().is_err());
+
+    let mut bad_cfg = default_config();
+    bad_cfg.quality = 0;
+    assert!(bad_cfg.validate().is_err());
+
+    let mut bad_cfg = default_config();
+    "img".clone_into(&mut bad_cfg.route);
+    assert!(bad_cfg.validate().is_err());
+
+    let mut bad_cfg = default_config();
+    "../escape".clone_into(&mut bad_cfg.cache_path);
+    assert!(bad_cfg.validate().is_err());
 }

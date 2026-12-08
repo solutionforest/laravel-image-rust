@@ -71,7 +71,24 @@ impl fmt::Display for Fit {
     }
 }
 
-/// Complete specification of an on-the-fly dynamic image transformation.
+/// Builds a canonical query string and HMAC-SHA256 signature for on-the-fly dynamic URLs.
+///
+/// ```
+/// use laravel_image::{Filter, Fit, Position, Transform, signed_url};
+///
+/// let transform = Transform::new()
+///     .width(800)
+///     .height(600)
+///     .fit(Fit::Cover)
+///     .position(Position::focal(0.5, 0.3))
+///     .sharpen(15)
+///     .filter(Filter::Warm)
+///     .auto_format();
+///
+/// let url = signed_url("/img", "my-secret-key", "photos/hero.jpg", &transform)?;
+/// assert!(url.starts_with("/img/photos/hero.jpg?w=800&h=600&fit=cover"));
+/// # Ok::<(), laravel_image::Error>(())
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Transform {
     width: Option<u32>,
@@ -586,10 +603,8 @@ impl Transform {
         let fallback = default_format
             .or_else(|| Format::from_path(path))
             .unwrap_or(Format::Jpeg);
-        match self.format {
-            Some(out) => out.resolve(accept, fallback),
-            None => fallback,
-        }
+        self.format
+            .map_or(fallback, |out| out.resolve(accept, fallback))
     }
 
     /// Applies the transformation pipeline to `image` enforcing `max_pixels`.
@@ -597,7 +612,20 @@ impl Transform {
     /// # Errors
     ///
     /// Returns [`Error::TooLarge`] if the output exceeds `max_pixels`.
-    pub fn apply_with_limit(&self, mut image: Image, max_pixels: u64) -> Result<Image, Error> {
+    pub fn apply_with_limit(&self, image: Image, max_pixels: u64) -> Result<Image, Error> {
+        self.apply_inner(image, Some(max_pixels))
+    }
+
+    /// Applies the transformation pipeline without changing pixel limits.
+    #[must_use]
+    pub fn apply(&self, image: Image) -> Image {
+        self.apply_inner(image, None).unwrap_or_else(|_| {
+            // Unreachable when limit is `None`, fallback preserves panic-free guarantee.
+            Image::create(1, 1)
+        })
+    }
+
+    fn apply_inner(&self, mut image: Image, max_pixels: Option<u64>) -> Result<Image, Error> {
         let bg = self.background.unwrap_or_default();
 
         // 1. Explicit pre-resize crop
@@ -623,11 +651,13 @@ impl Transform {
         if target_w.is_some() || target_h.is_some() {
             let (out_w, out_h) =
                 self.output_dimensions(image.width(), image.height(), target_w, target_h);
-            if u64::from(out_w) * u64::from(out_h) > max_pixels {
+            if let Some(limit) = max_pixels
+                && u64::from(out_w) * u64::from(out_h) > limit
+            {
                 return Err(Error::TooLarge {
                     width: out_w,
                     height: out_h,
-                    max_pixels,
+                    max_pixels: limit,
                 });
             }
             image = match self.fit {
@@ -666,14 +696,6 @@ impl Transform {
         }
 
         Ok(image)
-    }
-
-    /// Applies the transformation pipeline without changing pixel limits (uses `u64::MAX`).
-    #[must_use]
-    #[allow(clippy::missing_panics_doc)]
-    pub fn apply(&self, image: Image) -> Image {
-        self.apply_with_limit(image, u64::MAX)
-            .expect("u64::MAX pixel limit never overflows")
     }
 
     fn output_dimensions(
@@ -716,37 +738,47 @@ pub fn normalize_path(path: &str) -> Result<&str, Error> {
 
 /// Computes the canonical 32-character lowercase hex HMAC-SHA256 signature for `(path, transform)`.
 #[must_use]
-#[allow(clippy::missing_panics_doc)]
 pub fn sign(key: &str, path: &str, transform: &Transform) -> String {
-    let norm = path.trim_start_matches('/');
-    let query = transform.query();
-    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("HMAC accepts any key size");
-    mac.update(norm.as_bytes());
-    if !query.is_empty() {
-        mac.update(b"?");
-        mac.update(query.as_bytes());
-    }
-    let bytes = mac.finalize().into_bytes();
-    hex_prefix(&bytes[..16])
+    let bytes = compute_hmac_tag(key, path, transform);
+    hex_prefix(&bytes)
 }
 
 /// Verifies `signature` against `(key, path, transform)` in constant time.
 #[must_use]
-#[allow(clippy::missing_panics_doc)]
 pub fn verify(key: &str, path: &str, transform: &Transform, signature: &str) -> bool {
     let Ok(provided) = decode_hex_16(signature) else {
         return false;
     };
+    let expected = compute_hmac_tag(key, path, transform);
+    constant_time_eq_16(&expected, &provided)
+}
+
+/// Computes a 16-byte truncated HMAC-SHA256 tag without any fallible/panicking key init.
+fn compute_hmac_tag(key: &str, path: &str, transform: &Transform) -> [u8; 16] {
+    use sha2::Digest as _;
+
+    // Standard RFC 2104 key normalization to SHA-256 block size (64 bytes) so `Hmac::new` is infallible.
+    let key_bytes = key.as_bytes();
+    let mut block = [0u8; 64];
+    if key_bytes.len() > 64 {
+        let hashed = Sha256::digest(key_bytes);
+        block[..32].copy_from_slice(&hashed);
+    } else {
+        block[..key_bytes.len()].copy_from_slice(key_bytes);
+    }
+
     let norm = path.trim_start_matches('/');
     let query = transform.query();
-    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("HMAC accepts any key size");
+    let mut mac = HmacSha256::new(&block.into());
     mac.update(norm.as_bytes());
     if !query.is_empty() {
         mac.update(b"?");
         mac.update(query.as_bytes());
     }
-    let expected = mac.finalize().into_bytes();
-    constant_time_eq_16(&expected[..16], &provided)
+    let full = mac.finalize().into_bytes();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
 }
 
 fn constant_time_eq_16(a: &[u8], b: &[u8; 16]) -> bool {

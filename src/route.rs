@@ -38,7 +38,7 @@ impl ImageResponse {
         Self::from_bytes(Bytes::from(bytes), format)
     }
 
-    fn from_bytes(bytes: Bytes, format: Format) -> Self {
+    const fn from_bytes(bytes: Bytes, format: Format) -> Self {
         Self {
             bytes,
             format,
@@ -106,10 +106,11 @@ impl IntoResponse for ImageResponse {
         if self.vary_accept {
             builder = builder.header(header::VARY, "Accept");
         }
+        let body = Body::from(self.bytes);
         Response::from_http(
             builder
-                .body(Body::from(self.bytes))
-                .expect("valid HTTP image headers"),
+                .body(body)
+                .unwrap_or_else(|_| laravel::axum::http::Response::new(Body::empty())),
         )
     }
 }
@@ -289,7 +290,11 @@ fn not_modified_response(etag: &str, config: &ImageConfig, vary_accept: bool) ->
     if vary_accept {
         builder = builder.header(header::VARY, "Accept");
     }
-    Response::from_http(builder.body(Body::empty()).expect("valid 304 response"))
+    Response::from_http(
+        builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| laravel::axum::http::Response::new(Body::empty())),
+    )
 }
 
 pub(crate) fn resolve_disk(name: Option<&str>) -> laravel::Result<Disk> {
@@ -377,15 +382,18 @@ async fn acquire_flight(key: &str) -> OwnedMutexGuard<()> {
     static FLIGHTS: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
     let map = FLIGHTS.get_or_init(|| Mutex::new(HashMap::new()));
     let lock = {
-        let mut guard = map.lock().expect("singleflight map lock poisoned");
+        let mut guard = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Periodically prune uncontended entries so the map stays bounded.
         if guard.len() > 2048 {
             guard.retain(|_, v| Arc::strong_count(v) > 1);
         }
-        guard
-            .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
+        Arc::clone(
+            guard
+                .entry(key.to_owned())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
     };
     lock.lock_owned().await
 }

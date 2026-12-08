@@ -1,19 +1,57 @@
-# Laravel Image for Rust (`solutionforest/laravel-image-rust`)
+# Laravel Image for Rust
 
-Dynamic image manipulation library for [Laravel Rust](https://laravel.com/rust) — combining a fluent **Laravel PHP 13 `Illuminate\Image`-parity API**, SIMD resizing, rich color adjustments & preset filters, and a **signed on-the-fly dynamic URL route** (`GET /img/{*path}`) whose canonical URL grammar and HMAC-SHA256 signatures match [`solutionforest/laravel-image-go`](https://github.com/solutionforest/laravel-image-go) byte-for-byte.
+[![CI](https://github.com/solutionforest/laravel-image-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/solutionforest/laravel-image-rust/actions/workflows/ci.yml)
+[![Security & Licenses](https://github.com/solutionforest/laravel-image-rust/actions/workflows/security.yml/badge.svg)](https://github.com/solutionforest/laravel-image-rust/actions/workflows/security.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![MSRV: 1.99](https://img.shields.io/badge/MSRV-1.99-orange.svg)](Cargo.toml)
+[![Unsafe: Forbidden](https://img.shields.io/badge/unsafe-forbid-brightgreen.svg)](Cargo.toml)
 
-- **License:** MIT
-- **Default engine:** 100% pure Rust (`#![forbid(unsafe_code)]`, zero native C dependencies) using `image` + `fast_image_resize` (AVX2/NEON SIMD) + Rayon-parallel filters.
-- **Optional lossy WebP:** `--features webp-lossy` (BSD-3-Clause `libwebp`).
+**Dynamic, on-the-fly image manipulation for [Laravel Rust](https://laravel.com/rust).**
 
-## Installation
+Crop, resize, sharpen, adjust contrast, and apply filters through either a fluent **Laravel PHP 13 `Illuminate\Image`-parity API** or a **signed HTTP transformation route** (`GET /img/{*path}`) whose canonical URL grammar and HMAC-SHA256 signatures match its Go sibling [`solutionforest/laravel-image-go`](https://github.com/solutionforest/laravel-image-go) byte-for-byte.
+
+> **Table of Contents**
+> [Highlights](#highlights) · [Why This Library?](#why-this-library) · [Quick Start](#quick-start) · [Fluent API](#fluent-manipulation-api) · [Dynamic Signed URLs](#dynamic-on-the-fly-signed-urls) · [Configuration](#configuration) · [Extensibility](#custom-drivers--transformations) · [Quality & Testing](#quality--testing)
+
+---
+
+## Highlights
+
+- **100% Pure Rust by default** — `#![forbid(unsafe_code)]`, zero native C dependencies, SIMD Lanczos3 resizing (`fast_image_resize`), and Rayon-parallel color filters.
+- **Laravel PHP 13 fluent parity** — `from_storage`, `from_path`, `from_bytes`, `from_base64`, `cover_at` (anchors & focal points), `contain` (hex or automatic `dominant` color), `store` / `store_as` / `store_publicly`, `when` / `unless`, and `into_response`.
+- **Full dynamic on-the-fly URL engine** — `GET /img/{*path}` supports crop, resize, DPR, rotate, flip, sharpen, contrast, brightness, gamma, saturation, blur, pixelate, named presets (`warm`, `cool`, `vivid`, `vintage`, `noir`, `grayscale`, `sepia`, `invert`), and `fm=auto` (`Accept` AVIF/WebP negotiation).
+- **Production guardrails built in** — constant-time HMAC-SHA256 signature verification, strict query whitelist, pre-decode pixel limits (`IMAGE_MAX_PIXELS`), disk derivative caching, weak `ETag` + `304 Not Modified`, singleflight deduplication, core-bounded concurrency, and `laravel image:clear`.
+- **Cross-language contract** — shares `contracts/golden-vectors.json` with [`solutionforest/laravel-image-go`](https://github.com/solutionforest/laravel-image-go), so Rust and Go services behind the same CDN generate and verify identical signed URLs.
+
+---
+
+## Why This Library?
+
+Neither official `laravel-rust` (v0.2) nor `go.laravel.com` (v0.2) ships a first-party image manipulation package yet—Laravel's built-in `Illuminate\Image` is PHP-only and does not include a dynamic URL route or rich color filters.
+
+| Capability | Laravel PHP `Image` | Community Rust Crates | `solutionforest/laravel-image-rust` |
+| --- | :---: | :---: | :---: |
+| Runs natively in Laravel Rust (`laravel-rust 0.2`) | No (PHP) | Yes | **Yes** |
+| Fluent Laravel API (`from_storage`, `store*`, `dominant_color`) | Yes | Partial | **Yes** |
+| Signed `/img/{*path}` with crop, sharpen, contrast & filters | No | Resize/fit only | **Full pipeline** |
+| `fm=auto` (`Accept` AVIF/WebP negotiation + `Vary: Accept`) | No | No | **Yes** |
+| Pluggable `ImageDriver` & custom `Transformation` hooks | Yes | No | **Yes** |
+| Identical signed URL contract with Laravel Go | No | No | **Yes (shared golden vectors)** |
+
+---
+
+## Quick Start
+
+### 1. Add the dependency
 
 ```toml
 [dependencies]
 solutionforest-laravel-image = { git = "https://github.com/solutionforest/laravel-image-rust" }
 ```
 
-Register `ImageServiceProvider` in your Laravel Rust application:
+> **Optional lossy WebP encoding:** enable `--features webp-lossy` (uses BSD-3-Clause `libwebp`, requires a C compiler). Default pure-Rust WebP uses lossless encoding, and AVIF encoding is built in via pure-Rust `ravif`.
+
+### 2. Register `ImageServiceProvider`
 
 ```rust
 use laravel::Application;
@@ -24,14 +62,14 @@ Application::configure().with_providers(|providers| {
 });
 ```
 
-## 1. Fluent Manipulation API
+### 3. Manipulate fluently or generate a signed URL
 
 ```rust
-use laravel_image::{Background, Filter, Format, Image, Position};
+use laravel_image::{Filter, Fit, Image, Position, Transform};
 
-let image = Image::from_storage("avatars/photo.jpg", Some("public")).await?;
-
-let path = image
+// Fluent storage pipeline
+let saved_path = Image::from_storage("uploads/photo.jpg", Some("public"))
+    .await?
     .cover_at(400, 400, Position::focal(0.5, 0.3))
     .sharpen(15)
     .contrast(10)
@@ -40,23 +78,9 @@ let path = image
     .quality(82)
     .store_publicly("avatars", Some("public"))
     .await?;
-```
 
-### Supported Operations
-- **Sources:** `from_storage`, `from_path`, `from_bytes` (`read`), `from_bytes_with_limit`, `from_base64` (raw or `data:` URI), `create`, `create_with_color`
-- **Geometry:** `resize`, `scale`, `scale_down`, `cover`, `cover_at` (anchors or `Position::focal(x, y)`), `contain` / `contain_at` (hex or `Background::Dominant`), `crop`
-- **Transforms & Filters:** `orient`, `rotate` (90/180/270 or arbitrary angle with hex/`dominant` fill), `flip_horizontal`, `flip_vertical`, `sharpen(0..=100)`, `contrast(-100..=100)`, `brightness(-100..=100)`, `gamma(0.1..=10.0)`, `saturation(-100..=100)`, `blur(0..=100)`, `pixelate(1..=100)`, `colorize(r, g, b)`, `grayscale`, `sepia`, `invert`, `filter(Filter::Warm | Cool | Vivid | Vintage | Noir | Grayscale | Sepia | Invert)`, `place` (watermark), `when` / `unless`
-- **Extensibility:** `with_driver(Arc<dyn ImageDriver>)` and `transform(&dyn Transformation)`
-- **Inspection & Outputs:** `width`, `height`, `dimensions`, `dominant_color`, `mime_type`, `extension`, `to_webp`, `to_jpg`/`to_jpeg`, `to_png`, `to_gif`, `to_avif`, `to_bmp`, `quality`, `optimize`, `to_bytes`, `to_base64`, `to_data_uri`, `save`, `store`, `store_as`, `store_publicly`, `store_publicly_as`, `into_response`
-
-## 2. Dynamic On-the-Fly Signed URL Route
-
-`ImageServiceProvider` mounts `GET /img/{*path}` with HMAC-SHA256 verification, decompression-bomb protection, disk caching, weak `ETag` + `304 Not Modified`, singleflight deduplication, core-bounded concurrency, and `Accept` header format negotiation (`fm=auto` + `Vary: Accept`).
-
-```rust
-use laravel_image::{Background, Filter, Fit, Position, Transform};
-
-let signed_url = laravel_image::url(
+// Or serve dynamically on the fly via GET /img/{*path}
+let signed = laravel_image::url(
     "photos/hero.jpg",
     &Transform::new()
         .width(800)
@@ -70,56 +94,186 @@ let signed_url = laravel_image::url(
         .auto_format()
         .quality(82),
 )?;
-// => /img/photos/hero.jpg?w=800&h=600&dpr=2&fit=cover&pos=0.50,0.30&sharpen=15&contrast=10&filter=warm&fm=auto&q=82&s=...
 ```
 
-### Dynamic URL Query Parameters (Shared Rust + Go Spec)
+---
 
-| Param | Values | Notes |
+## Fluent Manipulation API
+
+Every operation is chainable and returns an updated `Image`:
+
+### Sources & Creation
+```rust
+let a = Image::from_storage("photos/hero.jpg", None).await?;
+let b = Image::from_path("assets/logo.png")?;
+let c = Image::from_bytes(&raw_bytes)?;
+let d = Image::from_bytes_with_limit(&raw_bytes, 16_000_000)?;
+let e = Image::from_base64("data:image/png;base64,...")?;
+let f = Image::create_with_color(800, 600, Color::rgb(18, 24, 38));
+```
+
+### Geometry, Crops & Orientation
+```rust
+let img = img
+    .orient()                                                  // EXIF auto-orient (applied on decode)
+    .crop(600, 400, 50, 20)                                    // Explicit pixel crop (w, h, x, y)
+    .cover_at(400, 400, Position::focal(0.5, 0.25))            // Smart fill + focal crop
+    .contain(500, 500, Background::Dominant)                   // Fit inside canvas with dominant fill
+    .scale_down(Some(1200), None)                              // Fit within max width without upscaling
+    .rotate(90, Background::Color(Color::WHITE))               // Fast 90/180/270 or arbitrary angle
+    .flip_horizontal();                                        // Or .flip_vertical() / .flip(Flip::Both)
+```
+
+### Adjustments, Presets, Watermarks & Conditionals
+```rust
+let img = img
+    .brightness(8)            // -100..=100
+    .contrast(12)             // -100..=100
+    .gamma(1.1)               // 0.1..=10.0
+    .saturation(15)           // -100..=100
+    .sharpen(20)              // 0..=100
+    .blur(0)                  // 0..=100
+    .pixelate(1)              // 1..=100
+    .colorize(5, 0, -5)       // RGB shifts (-100..=100 each)
+    .filter(Filter::Vivid)    // Warm | Cool | Vivid | Vintage | Noir | Grayscale | Sepia | Invert
+    .place(&watermark, Position::BottomRight, 16, 16, 75)
+    .when(is_thumbnail, |i| i.sharpen(10))
+    .unless(keep_color, Image::grayscale);
+```
+
+### Inspection & Outputs
+```rust
+let (w, h) = img.dimensions();
+let avg = img.dominant_color();             // e.g. Color { r, g, b, a }
+
+let bytes    = img.to_webp().quality(82).to_bytes()?;
+let data_uri = img.to_png().to_data_uri()?;
+let response = img.to_avif().quality(70).into_response()?.max_age(86_400);
+
+img.save("out/thumb.jpg")?;
+let path = img.store_publicly("avatars", None).await?;
+let named = img.store_publicly_as("avatars", "user-42.webp", None).await?;
+```
+
+---
+
+## Dynamic On-the-Fly Signed URLs
+
+```mermaid
+flowchart LR
+    Req["GET /img/{*path}?w&h&crop&sharpen&filter&fm=auto&s=..."] --> Sig["Verify HMAC-SHA256 + Bounds"]
+    Sig --> ETag{"If-None-Match?"}
+    ETag -- "Match" --> R304["304 Not Modified"]
+    ETag -- "Miss" --> Cache{"Disk Cache Hit?"}
+    Cache -- "Hit" --> Resp["200 OK (ETag, Vary: Accept, Cache-Control)"]
+    Cache -- "Miss" --> SF["Singleflight + Core Semaphore"]
+    SF --> Pipe["Decode -> Crop/Fit -> Filters -> Encode"]
+    Pipe --> Store["Write Cache Derivative"] --> Resp
+```
+
+### Query Parameter Reference (Shared Rust + Go Spec)
+
+| Parameter | Accepted Values | Description |
 | --- | --- | --- |
-| `w`, `h` | positive integer | CSS pixels (multiplied by `dpr`) |
-| `dpr` | `1..=4` | Default `1` (omitted) |
-| `fit` | `scale-down`, `scale`, `cover`, `contain`, `resize` | Default `scale-down` |
-| `pos` | `center`, `top`, `bottom`, `left`, `right`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, or `fx,fy` (`0.00..=1.00`) | Default `center` |
+| `w`, `h` | positive integer | Target CSS pixels (multiplied by `dpr`) |
+| `dpr` | `1..=4` | Device pixel ratio (default `1`, omitted) |
+| `fit` | `scale-down`, `scale`, `cover`, `contain`, `resize` | Resize strategy (default `scale-down`) |
+| `pos` | `center`, `top`, `bottom`, `left`, `right`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, or `fx,fy` (`0.00..=1.00`) | Focal anchor for `cover` / `contain` |
 | `crop` | `w,h,x,y` | Explicit pre-resize pixel crop |
-| `bg` | `dominant` or hex (`ffffff`, `ff000080`) | Background for `contain` and `rot` |
-| `rot` | `-359..=359` | Clockwise rotation degrees |
-| `flip` | `h`, `v`, `hv` | Horizontal / vertical / both |
+| `bg` | `dominant`, `transparent`, or hex (`ffffff`, `ff000080`) | Background fill for `contain` and `rot` |
+| `rot` | `-359..=359` | Clockwise rotation in degrees |
+| `flip` | `h`, `v`, `hv` | Horizontal, vertical, or both |
 | `sharpen` | `1..=100` | Unsharp mask strength |
 | `contrast` | `-100..=100` | Contrast adjustment |
 | `brightness` | `-100..=100` | Brightness adjustment |
-| `gamma` | `0.1..=10.0` | Gamma correction |
-| `saturation` | `-100..=100` | Saturation adjustment |
-| `blur` | `1..=100` | Gaussian blur |
+| `gamma` | `0.1..=10.0` | Gamma curve correction |
+| `saturation` | `-100..=100` | Color saturation adjustment |
+| `blur` | `1..=100` | Separable Gaussian blur |
 | `pixelate` | `1..=100` | Mosaic block size |
-| `filter` | comma-separated presets (`grayscale`, `sepia`, `invert`, `warm`, `cool`, `vivid`, `vintage`, `noir`) | Applied in order |
-| `fm` | `auto`, `jpg`, `png`, `webp`, `avif`, `gif`, `bmp` | `auto` negotiates AVIF → WebP → fallback + `Vary: Accept` |
-| `q` | `1..=100` | Encoding quality |
-| `s` | 32-char lowercase hex | Required HMAC-SHA256 signature |
+| `filter` | comma-separated: `grayscale`, `sepia`, `invert`, `warm`, `cool`, `vivid`, `vintage`, `noir` | Named filter presets applied in order |
+| `fm` | `auto`, `jpg`, `png`, `webp`, `avif`, `gif`, `bmp` | `auto` negotiates AVIF -> WebP -> fallback + `Vary: Accept` |
+| `q` | `1..=100` | Lossy output quality |
+| `s` | 32-char lowercase hex | Required truncated HMAC-SHA256 signature |
 
-Clear cached derivatives via CLI:
+### Clearing Cached Derivatives
 
 ```sh
-laravel image:clear
-laravel image:clear photos/hero.jpg
+laravel image:clear                   # Clear entire cache directory
+laravel image:clear photos/hero.jpg   # Clear derivatives for a specific image or folder
 ```
 
-## Configuration (`IMAGE_*`)
+---
+
+## Configuration
+
+All settings load automatically from environment variables via Laravel Rust's `Section` config:
 
 | Env Var | Default | Description |
 | --- | --- | --- |
-| `IMAGE_MAX_PIXELS` | `40000000` | Max decoded or output pixel count |
-| `IMAGE_MAX_DIMENSION` | `4000` | Max requested width/height after `dpr` |
-| `IMAGE_QUALITY` | `80` | Default lossy quality |
-| `IMAGE_FORMAT` | path ext / `jpg` | Default output format when `fm` is omitted |
-| `IMAGE_SIGN_KEY` | `APP_KEY` | HMAC-SHA256 signing key |
+| `IMAGE_MAX_PIXELS` | `40000000` | Maximum decoded or output pixel count (`w * h`) |
+| `IMAGE_MAX_DIMENSION` | `4000` | Maximum requested width or height after `dpr` |
+| `IMAGE_QUALITY` | `80` | Default lossy encoding quality (`1..=100`) |
+| `IMAGE_FORMAT` | source ext / `jpg` | Default output format when `fm` is omitted |
+| `IMAGE_SIGN_KEY` | `APP_KEY` | HMAC-SHA256 signing key (redacted in `Debug`) |
 | `IMAGE_SOURCE_DISK` | default disk | Storage disk for source images |
 | `IMAGE_CACHE_DISK` | default disk | Storage disk for cached derivatives |
-| `IMAGE_CACHE_PATH` | `.image-cache` | Subdirectory on cache disk |
+| `IMAGE_CACHE_PATH` | `.image-cache` | Subdirectory inside cache disk |
 | `IMAGE_MAX_AGE` | `31536000` | `Cache-Control` `max-age` seconds |
-| `IMAGE_PRIVATE` | `false` | Emit `Cache-Control: private` |
-| `IMAGE_ROUTE` | `/img` | Route prefix (empty disables route registration) |
+| `IMAGE_PRIVATE` | `false` | Emit `Cache-Control: private` instead of `public, immutable` |
+| `IMAGE_ROUTE` | `/img` | Route prefix (set empty string `""` to disable automatic route) |
+
+---
+
+## Custom Drivers & Transformations
+
+Swap in a custom codec backend (such as `libvips`) via `ImageDriver`, or hook custom pixel algorithms via `Transformation`:
+
+```rust
+use laravel_image::{Error, Image, Transformation};
+
+#[derive(Debug)]
+struct RedTint;
+
+impl Transformation for RedTint {
+    fn apply(&self, image: &mut image::RgbaImage) -> Result<(), Error> {
+        for px in image.pixels_mut() {
+            px.0[0] = px.0[0].saturating_add(30);
+        }
+        Ok(())
+    }
+}
+
+let tinted = img.transform(&RedTint)?;
+```
+
+---
+
+## Quality & Testing
+
+This crate enforces strict compile-time and static-analysis guardrails in `Cargo.toml` and GitHub Actions:
+
+- `#![forbid(unsafe_code)]`, `#![forbid(non_ascii_idents)]`, `missing_docs = "deny"`, `unreachable_pub = "deny"`
+- Clippy `all`, `pedantic`, `nursery`, plus panic-free restrictions (`unwrap_used`, `expect_used`, `panic`, `clone_on_ref_ptr`, `str_to_string`) all set to `deny`
+- Zero-warning `rustdoc` + runnable doctests
+- Continuous `cargo-deny` (advisories, permissive license allowlist, bans) and `cargo-audit`
+
+Run the full local verification suite:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo test --doc
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+cargo deny check
+```
+
+---
+
+## Sibling Repository
+
+- Go (`go.laravel.com`): [`solutionforest/laravel-image-go`](https://github.com/solutionforest/laravel-image-go)
 
 ## License
 
-MIT — Copyright (c) 2026 Solution Forest Limited.
+MIT — Copyright (c) 2026 Solution Forest Limited. See [LICENSE](LICENSE).

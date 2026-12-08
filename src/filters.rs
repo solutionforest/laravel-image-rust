@@ -73,7 +73,7 @@ impl fmt::Display for Filter {
 }
 
 /// Applies a named [`Filter`] preset in place.
-pub fn apply_filter(img: &mut RgbaImage, filter: Filter) {
+pub(crate) fn apply_filter(img: &mut RgbaImage, filter: Filter) {
     match filter {
         Filter::Grayscale => grayscale(img),
         Filter::Sepia => sepia(img),
@@ -104,12 +104,15 @@ pub fn apply_filter(img: &mut RgbaImage, filter: Filter) {
 }
 
 /// Converts the image to Rec.709 grayscale, preserving alpha.
-pub fn grayscale(img: &mut RgbaImage) {
+pub(crate) fn grayscale(img: &mut RgbaImage) {
     img.as_mut().par_chunks_exact_mut(4).for_each(|px| {
-        let luma =
-            (0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2]))
-                .round()
-                .clamp(0.0, 255.0) as u8;
+        let luma = 0.0722_f32
+            .mul_add(
+                f32::from(px[2]),
+                0.7152_f32.mul_add(f32::from(px[1]), 0.2126 * f32::from(px[0])),
+            )
+            .round()
+            .clamp(0.0, 255.0) as u8;
         px[0] = luma;
         px[1] = luma;
         px[2] = luma;
@@ -117,7 +120,7 @@ pub fn grayscale(img: &mut RgbaImage) {
 }
 
 /// Applies a classic sepia tone, preserving alpha.
-pub fn sepia(img: &mut RgbaImage) {
+pub(crate) fn sepia(img: &mut RgbaImage) {
     apply_sepia_mix(img, 1.0);
 }
 
@@ -127,17 +130,23 @@ fn apply_sepia_mix(img: &mut RgbaImage, strength: f32) {
         let r = f32::from(px[0]);
         let g = f32::from(px[1]);
         let b = f32::from(px[2]);
-        let sr = (0.393 * r + 0.769 * g + 0.189 * b).min(255.0);
-        let sg = (0.349 * r + 0.686 * g + 0.168 * b).min(255.0);
-        let sb = (0.272 * r + 0.534 * g + 0.131 * b).min(255.0);
-        px[0] = (r * inv + sr * strength).round().clamp(0.0, 255.0) as u8;
-        px[1] = (g * inv + sg * strength).round().clamp(0.0, 255.0) as u8;
-        px[2] = (b * inv + sb * strength).round().clamp(0.0, 255.0) as u8;
+        let sr = 0.189_f32
+            .mul_add(b, 0.769_f32.mul_add(g, 0.393 * r))
+            .min(255.0);
+        let sg = 0.168_f32
+            .mul_add(b, 0.686_f32.mul_add(g, 0.349 * r))
+            .min(255.0);
+        let sb = 0.131_f32
+            .mul_add(b, 0.534_f32.mul_add(g, 0.272 * r))
+            .min(255.0);
+        px[0] = sr.mul_add(strength, r * inv).round().clamp(0.0, 255.0) as u8;
+        px[1] = sg.mul_add(strength, g * inv).round().clamp(0.0, 255.0) as u8;
+        px[2] = sb.mul_add(strength, b * inv).round().clamp(0.0, 255.0) as u8;
     });
 }
 
 /// Inverts RGB channels while preserving alpha.
-pub fn invert(img: &mut RgbaImage) {
+pub(crate) fn invert(img: &mut RgbaImage) {
     img.as_mut().par_chunks_exact_mut(4).for_each(|px| {
         px[0] = 255 - px[0];
         px[1] = 255 - px[1];
@@ -146,7 +155,7 @@ pub fn invert(img: &mut RgbaImage) {
 }
 
 /// Adjusts brightness by `-100..=100`.
-pub fn brightness(img: &mut RgbaImage, amount: i8) {
+pub(crate) fn brightness(img: &mut RgbaImage, amount: i8) {
     let clamped = i32::from(amount.clamp(-100, 100));
     if clamped == 0 {
         return;
@@ -157,21 +166,21 @@ pub fn brightness(img: &mut RgbaImage, amount: i8) {
 }
 
 /// Adjusts contrast by `-100..=100`.
-pub fn contrast(img: &mut RgbaImage, amount: i8) {
+pub(crate) fn contrast(img: &mut RgbaImage, amount: i8) {
     let clamped = f32::from(amount.clamp(-100, 100));
     if clamped == 0.0 {
         return;
     }
     let factor = ((100.0 + clamped) / 100.0).powi(2);
     let lut: [u8; 256] = std::array::from_fn(|i| {
-        let v = (((i as f32 / 255.0) - 0.5) * factor + 0.5) * 255.0;
+        let v = ((i as f32 / 255.0) - 0.5).mul_add(factor, 0.5) * 255.0;
         v.round().clamp(0.0, 255.0) as u8
     });
     apply_rgb_lut(img, &lut);
 }
 
 /// Applies gamma correction (`0.1..=10.0`, where `1.0` is identity).
-pub fn gamma(img: &mut RgbaImage, value: f32) {
+pub(crate) fn gamma(img: &mut RgbaImage, value: f32) {
     let g = value.clamp(0.1, 10.0);
     if (g - 1.0).abs() < 1e-4 {
         return;
@@ -185,7 +194,7 @@ pub fn gamma(img: &mut RgbaImage, value: f32) {
 }
 
 /// Adjusts color saturation by `-100..=100` (`-100` is fully desaturated).
-pub fn saturation(img: &mut RgbaImage, amount: i8) {
+pub(crate) fn saturation(img: &mut RgbaImage, amount: i8) {
     let clamped = f32::from(amount.clamp(-100, 100));
     if clamped == 0.0 {
         return;
@@ -195,15 +204,15 @@ pub fn saturation(img: &mut RgbaImage, amount: i8) {
         let r = f32::from(px[0]);
         let g = f32::from(px[1]);
         let b = f32::from(px[2]);
-        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        px[0] = (luma + (r - luma) * factor).round().clamp(0.0, 255.0) as u8;
-        px[1] = (luma + (g - luma) * factor).round().clamp(0.0, 255.0) as u8;
-        px[2] = (luma + (b - luma) * factor).round().clamp(0.0, 255.0) as u8;
+        let luma = 0.0722_f32.mul_add(b, 0.7152_f32.mul_add(g, 0.2126 * r));
+        px[0] = (r - luma).mul_add(factor, luma).round().clamp(0.0, 255.0) as u8;
+        px[1] = (g - luma).mul_add(factor, luma).round().clamp(0.0, 255.0) as u8;
+        px[2] = (b - luma).mul_add(factor, luma).round().clamp(0.0, 255.0) as u8;
     });
 }
 
 /// Shifts individual RGB channels by `-100..=100` each.
-pub fn colorize(img: &mut RgbaImage, red: i8, green: i8, blue: i8) {
+pub(crate) fn colorize(img: &mut RgbaImage, red: i8, green: i8, blue: i8) {
     let dr = (f32::from(red.clamp(-100, 100)) * 2.55).round() as i32;
     let dg = (f32::from(green.clamp(-100, 100)) * 2.55).round() as i32;
     let db = (f32::from(blue.clamp(-100, 100)) * 2.55).round() as i32;
@@ -218,7 +227,7 @@ pub fn colorize(img: &mut RgbaImage, red: i8, green: i8, blue: i8) {
 }
 
 /// Applies Gaussian blur (`0..=100`, where `0` is a no-op).
-pub fn blur(img: &mut RgbaImage, amount: u8) {
+pub(crate) fn blur(img: &mut RgbaImage, amount: u8) {
     let clamped = amount.min(100);
     if clamped == 0 {
         return;
@@ -229,7 +238,7 @@ pub fn blur(img: &mut RgbaImage, amount: u8) {
 }
 
 /// Sharpens the image using an unsharp mask (`0..=100`, where `0` is a no-op).
-pub fn sharpen(img: &mut RgbaImage, amount: u8) {
+pub(crate) fn sharpen(img: &mut RgbaImage, amount: u8) {
     let clamped = amount.min(100);
     if clamped == 0 {
         return;
@@ -245,13 +254,13 @@ pub fn sharpen(img: &mut RgbaImage, amount: u8) {
             for c in 0..3 {
                 let o = f32::from(orig[c]);
                 let b = f32::from(blur_px[c]);
-                orig[c] = (o + (o - b) * strength).round().clamp(0.0, 255.0) as u8;
+                orig[c] = (o - b).mul_add(strength, o).round().clamp(0.0, 255.0) as u8;
             }
         });
 }
 
 /// Applies a mosaic pixelation effect with block size `1..=100`.
-pub fn pixelate(img: &mut RgbaImage, size: u8) {
+pub(crate) fn pixelate(img: &mut RgbaImage, size: u8) {
     let block = u32::from(size.min(100));
     if block <= 1 {
         return;
@@ -337,10 +346,10 @@ fn gaussian_blur_rgba(img: &RgbaImage, sigma: f32) -> RgbaImage {
                     let sx =
                         (x as isize + ki as isize - radius).clamp(0, w_usize as isize - 1) as usize;
                     let idx = row_offset + sx * 4;
-                    acc[0] += f32::from(src[idx]) * weight;
-                    acc[1] += f32::from(src[idx + 1]) * weight;
-                    acc[2] += f32::from(src[idx + 2]) * weight;
-                    acc[3] += f32::from(src[idx + 3]) * weight;
+                    acc[0] = f32::from(src[idx]).mul_add(weight, acc[0]);
+                    acc[1] = f32::from(src[idx + 1]).mul_add(weight, acc[1]);
+                    acc[2] = f32::from(src[idx + 2]).mul_add(weight, acc[2]);
+                    acc[3] = f32::from(src[idx + 3]).mul_add(weight, acc[3]);
                 }
                 let out_idx = x * 4;
                 row_out[out_idx..out_idx + 4].copy_from_slice(&acc);
@@ -358,10 +367,10 @@ fn gaussian_blur_rgba(img: &RgbaImage, sigma: f32) -> RgbaImage {
                     let sy =
                         (y as isize + ki as isize - radius).clamp(0, h_usize as isize - 1) as usize;
                     let idx = (sy * w_usize + x) * 4;
-                    acc[0] += horiz[idx] * weight;
-                    acc[1] += horiz[idx + 1] * weight;
-                    acc[2] += horiz[idx + 2] * weight;
-                    acc[3] += horiz[idx + 3] * weight;
+                    acc[0] = horiz[idx].mul_add(weight, acc[0]);
+                    acc[1] = horiz[idx + 1].mul_add(weight, acc[1]);
+                    acc[2] = horiz[idx + 2].mul_add(weight, acc[2]);
+                    acc[3] = horiz[idx + 3].mul_add(weight, acc[3]);
                 }
                 let out_idx = x * 4;
                 row_out[out_idx] = acc[0].round().clamp(0.0, 255.0) as u8;
@@ -371,5 +380,5 @@ fn gaussian_blur_rgba(img: &RgbaImage, sigma: f32) -> RgbaImage {
             }
         });
 
-    RgbaImage::from_raw(w, h, out).expect("buffer dimensions match")
+    RgbaImage::from_raw(w, h, out).unwrap_or_else(|| img.clone())
 }

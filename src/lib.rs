@@ -10,6 +10,23 @@
 //!    HMAC-SHA256 signed URLs shared identically with `solutionforest/laravel-image-go`, disk
 //!    caching, weak `ETag` / `304`, `fm=auto` (`Accept` AVIF/WebP negotiation), singleflight,
 //!    concurrency limiting, decompression-bomb protection, and `laravel image:clear`.
+//!
+//! # Quick Example
+//!
+//! ```
+//! use laravel_image::{Background, Color, Filter, Image, Position};
+//!
+//! let bytes = Image::create_with_color(200, 100, Color::rgb(40, 120, 200))
+//!     .cover_at(80, 80, Position::focal(0.5, 0.3))
+//!     .sharpen(15)
+//!     .contrast(10)
+//!     .filter(Filter::Warm)
+//!     .to_webp()
+//!     .quality(82)
+//!     .to_bytes()?;
+//! assert!(!bytes.is_empty());
+//! # Ok::<(), laravel_image::Error>(())
+//! ```
 
 mod color;
 mod command;
@@ -224,7 +241,7 @@ impl ServiceProvider for ImageServiceProvider {
         let has_key = config
             .sign_key
             .as_deref()
-            .or(app.config().app.key.as_deref())
+            .or_else(|| app.config().app.key.as_deref())
             .is_some_and(|k| !k.is_empty());
         if !config.route.is_empty() && !has_key {
             return Err(

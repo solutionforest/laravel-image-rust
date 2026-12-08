@@ -13,7 +13,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 
 use crate::format::{Format, OutputFormat};
 use crate::image::{Image, hex_prefix};
-use crate::transform::{Transform, normalize_path, sign, verify};
+use crate::transform::{Transform, normalize_path, sign, valid_preset_name, verify};
 use crate::{Error, ImageConfig};
 
 /// Maximum source file size read by the dynamic HTTP route (64 MiB).
@@ -219,7 +219,7 @@ pub fn signed_preset_url<S: std::hash::BuildHasher>(
     overrides: &Transform,
 ) -> Result<String, Error> {
     let norm = normalize_path(path)?;
-    if !presets.contains_key(preset) {
+    if !valid_preset_name(preset) || !presets.contains_key(preset) {
         return Err(Error::InvalidParameter(format!(
             "unknown preset `{preset}`"
         )));

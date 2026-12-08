@@ -243,7 +243,7 @@ All settings load automatically from environment variables via Laravel Rust's `S
 | `IMAGE_MAX_AGE` | `31536000` | `Cache-Control` `max-age` seconds |
 | `IMAGE_PRIVATE` | `false` | Emit `Cache-Control: private` instead of `public, immutable` |
 | `IMAGE_ROUTE` | `/img` | Route prefix (set empty string `""` to disable automatic route) |
-| `IMAGE_PRESETS` | none | Named presets: `name=query` pairs separated by `;` (e.g. `thumb=w=200&h=200&fit=cover&fm=auto`) |
+| `IMAGE_PRESETS` | none | Named presets: `name=query` pairs separated by `;` (e.g. `thumb=w=200&h=200&fit=cover&fm=auto`). Names must match `[A-Za-z0-9_.-]+`; definitions may not contain `p`, `s`, or `exp` (set expiry per link instead) |
 | `IMAGE_PRESETS_ONLY` | `false` | Reject raw visual params and only allow `p`/`exp` (with `s`) |
 
 ---

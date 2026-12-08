@@ -160,9 +160,12 @@ impl ImageConfig {
                 "IMAGE_CACHE_PATH must be a non-empty relative directory below the disk root",
             ));
         }
-        for query in self.preset_map()?.values() {
-            Transform::parse_with_presets(query, &HashMap::new(), false).map_err(|_| {
-                Error::InvalidConfig("each IMAGE_PRESETS value must be a valid query")
+        let presets = self.preset_map()?;
+        for name in presets.keys() {
+            Transform::parse_with_presets(&format!("p={name}"), &presets, false).map_err(|_| {
+                Error::InvalidConfig(
+                    "each IMAGE_PRESETS value must only use known visual parameters (no `p`, `s`, `exp`, or duplicates)",
+                )
             })?;
         }
         Ok(())
@@ -172,7 +175,8 @@ impl ImageConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidConfig`] when an entry is not a `name=query` pair or has an empty name.
+    /// Returns [`Error::InvalidConfig`] when an entry is not a `name=query` pair, a name is not
+    /// `[A-Za-z0-9_.-]+`, or a name is repeated.
     pub fn preset_map(&self) -> Result<HashMap<String, String>, Error> {
         let mut map = HashMap::new();
         for entry in &self.presets {
@@ -186,12 +190,17 @@ impl ImageConfig {
                 ));
             };
             let name = name.trim();
-            if name.is_empty() {
+            if !transform::valid_preset_name(name) {
                 return Err(Error::InvalidConfig(
-                    "IMAGE_PRESETS names must not be empty",
+                    "IMAGE_PRESETS names must match `[A-Za-z0-9_.-]+`",
                 ));
             }
-            map.insert(name.to_owned(), query.to_owned());
+            if map
+                .insert(name.to_owned(), query.trim().to_owned())
+                .is_some()
+            {
+                return Err(Error::InvalidConfig("IMAGE_PRESETS names must be unique"));
+            }
         }
         Ok(map)
     }

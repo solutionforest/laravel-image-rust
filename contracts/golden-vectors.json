@@ -3,7 +3,8 @@
   "presets": {
     "thumb": "w=200&h=200&fit=cover&fm=auto",
     "avatar": "w=96&h=96&fit=cover&fm=webp&q=80",
-    "nested": "p=thumb"
+    "nested": "p=thumb",
+    "expiring": "w=100&exp=4102444800"
   },
   "vectors": [
     {
@@ -120,6 +121,23 @@
       "normalized_path": "avatars/u1.jpg",
       "input_query": "p=nested",
       "expect_error": true
+    },
+    {
+      "name": "preset_cannot_contain_exp",
+      "key": "another-secret-key",
+      "path": "avatars/u1.jpg",
+      "normalized_path": "avatars/u1.jpg",
+      "input_query": "p=expiring",
+      "expect_error": true
+    },
+    {
+      "name": "presets_only_requires_preset",
+      "key": "another-secret-key",
+      "path": "avatars/u1.jpg",
+      "normalized_path": "avatars/u1.jpg",
+      "input_query": "exp=4102444800",
+      "expect_error": true,
+      "presets_only": true
     }
   ]
 }

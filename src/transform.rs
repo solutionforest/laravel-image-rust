@@ -46,6 +46,15 @@ fn is_known_param(key: &str) -> bool {
     PARAM_ORDER.contains(&key)
 }
 
+/// Returns `true` when `name` is non-empty and only uses URL-safe `[A-Za-z0-9_.-]` characters,
+/// so `p=<name>` never needs escaping and Rust/Go build identical URLs.
+pub(crate) fn valid_preset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 fn parse_preset_definition(query: &str) -> Result<HashMap<String, String>, Error> {
     let mut params = HashMap::new();
     for pair in query.trim().split('&') {
@@ -67,6 +76,12 @@ fn parse_preset_definition(query: &str) -> Result<HashMap<String, String>, Error
             "s" => {
                 return Err(Error::InvalidParameter(
                     "a preset may not contain a signature".to_owned(),
+                ));
+            }
+            "exp" => {
+                return Err(Error::InvalidParameter(
+                    "a preset may not contain `exp`; set expiry per link with `signed_url_until`"
+                        .to_owned(),
                 ));
             }
             other if !is_known_param(other) => {

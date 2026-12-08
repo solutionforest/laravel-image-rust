@@ -367,6 +367,7 @@ pub(crate) fn sanitize_webp(bytes: &[u8], strip_icc: bool) -> Option<Vec<u8>> {
 /// `webp-lossy` libwebp path), creating or patching the `VP8X` extended-format header.
 ///
 /// Returns `None` when the RIFF container cannot be parsed.
+#[cfg(feature = "webp-lossy")]
 pub(crate) fn embed_webp_icc(bytes: &[u8], icc: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     if icc.is_empty() {
         return Some(bytes.to_vec());

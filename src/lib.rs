@@ -34,6 +34,7 @@ mod command;
 mod driver;
 mod filters;
 mod format;
+mod icc;
 mod image;
 mod memcache;
 mod remote;
@@ -54,6 +55,7 @@ pub use crate::command::clear;
 pub use crate::driver::{DecodedImage, ImageDriver, PureRustDriver, Transformation};
 pub use crate::filters::Filter;
 pub use crate::format::{Format, OutputFormat};
+pub use crate::icc::SourceIcc;
 pub use crate::image::{CropRect, DEFAULT_MAX_PIXELS, DEFAULT_QUALITY, Flip, Image, Position};
 pub use crate::remote::RemoteSource;
 pub use crate::route::{

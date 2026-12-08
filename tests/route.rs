@@ -7,7 +7,8 @@ use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
-use image::{AnimationDecoder, Delay, Frame, RgbaImage};
+use image::codecs::jpeg::JpegEncoder;
+use image::{AnimationDecoder, ColorType, Delay, Frame, ImageEncoder, Rgb, RgbImage, RgbaImage};
 use laravel::Application;
 use laravel::http::IntoResponse;
 use laravel::storage::{self, Bytes};
@@ -43,6 +44,23 @@ async fn test_app_with(private: bool, presets_only: bool) -> Application {
             img.private = private;
             img.presets = vec!["thumb=w=120&h=120&fit=cover&fm=png".to_owned()];
             img.presets_only = presets_only;
+        })
+        .create();
+    app.boot().await.expect("boot app");
+    app
+}
+
+async fn test_app_with_memory_cache(bytes: u64) -> Application {
+    let app = Application::configure()
+        .with_providers(|providers| {
+            providers.add(ImageServiceProvider);
+        })
+        .with_config(move |config, _| {
+            config.app.key = Some(TEST_KEY.to_owned());
+            let img = config.section_mut::<ImageConfig>();
+            img.max_dimension = 1000;
+            img.max_pixels = 1_000_000;
+            img.memory_cache_bytes = bytes;
         })
         .create();
     app.boot().await.expect("boot app");
@@ -693,4 +711,293 @@ async fn animated_webp_passthrough_filters_metadata_and_resize_falls_back_to_gif
         .collect_frames()
         .expect("frames");
     assert_eq!(frames.len(), 1, "anim=first flattens");
+}
+
+// ---------------------------------------------------------------------------
+// AHL-705: derivative aliases (304 for animated fallbacks) and ICC-safe AVIF
+// ---------------------------------------------------------------------------
+
+/// Builds a small sRGB-profile ICC blob with a `desc` description tag.
+fn srgb_icc() -> Vec<u8> {
+    let text = b"sRGB IEC61966-2.1";
+    let mut out = vec![0u8; 128];
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(b"desc");
+    out.extend_from_slice(&144u32.to_be_bytes());
+    let mut tag = b"desc\0\0\0\0".to_vec();
+    tag.extend_from_slice(&u32::try_from(text.len() + 1).unwrap().to_be_bytes());
+    tag.extend_from_slice(text);
+    tag.push(0);
+    out.extend_from_slice(&u32::try_from(tag.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(&tag);
+    out
+}
+
+fn jpeg_with_icc(icc: &[u8]) -> Vec<u8> {
+    let img = RgbImage::from_pixel(64, 48, Rgb([210, 140, 60]));
+    let mut out = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, 90);
+    encoder
+        .set_icc_profile(icc.to_vec())
+        .expect("icc profile accepted");
+    encoder
+        .write_image(img.as_raw(), 64, 48, ColorType::Rgb8.into())
+        .expect("encode source jpeg");
+    out
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[tokio::test]
+async fn animated_fallback_alias_returns_304_without_reloading_the_source() {
+    let gif = animated_gif(4, 32, 24);
+    let app = test_app_with_memory_cache(4_000_000).await;
+    let auto_url = app
+        .scope(async || {
+            let _fake = storage::fake("local");
+            storage::disk("local")
+                .expect("local disk")
+                .put("anim/sticker.gif", Bytes::from(gif))
+                .await
+                .expect("put animated gif");
+            url(
+                "anim/sticker.gif",
+                &Transform::new().width(16).auto_format(),
+            )
+            .expect("auto url")
+        })
+        .await;
+
+    // fm=auto + Accept WebP negotiates WebP, but animated sources fall back to GIF and write an
+    // alias mapping the negotiated key to the served GIF hash.
+    let first = app.get(&auto_url).header("accept", "image/webp,*/*").await;
+    first.assert_ok();
+    assert_eq!(first.header("content-type"), Some("image/gif"));
+    assert_eq!(first.header("vary"), Some("Accept"));
+    let etag = first.header("etag").expect("etag").to_owned();
+
+    // Delete the source: a second conditional request must answer 304 from the alias without
+    // fetching (or even needing) the source.
+    app.scope(async || {
+        storage::disk("local")
+            .expect("local disk")
+            .delete("anim/sticker.gif")
+            .await
+            .expect("delete source");
+    })
+    .await;
+
+    app.get(&auto_url)
+        .header("accept", "image/webp,*/*")
+        .header("if-none-match", &etag)
+        .await
+        .assert_status(304);
+
+    // Without the conditional header the derivative is still served from the cache, source gone.
+    let warm = app.get(&auto_url).header("accept", "image/webp,*/*").await;
+    warm.assert_ok();
+    assert_eq!(warm.header("content-type"), Some("image/gif"));
+    assert_eq!(warm.header("etag"), Some(etag.as_str()));
+}
+
+#[tokio::test]
+async fn fm_auto_falls_back_to_webp_for_non_srgb_sources() {
+    let app = test_app(false).await;
+    let p3 = include_bytes!("fixtures/DisplayP3.icc").to_vec();
+    let source = jpeg_with_icc(&p3);
+    let auto_url = app
+        .scope(async || {
+            let _fake = storage::fake("local");
+            storage::disk("local")
+                .expect("local disk")
+                .put("photos/p3.jpg", Bytes::from(source))
+                .await
+                .expect("put P3 jpeg");
+            url("photos/p3.jpg", &Transform::new().width(32).auto_format()).expect("auto url")
+        })
+        .await;
+
+    // AVIF is preferred and accepted, but the P3 profile would be dropped, so WebP wins.
+    let res = app
+        .get(&auto_url)
+        .header("accept", "image/avif,image/webp,*/*")
+        .await;
+    res.assert_ok();
+    assert_eq!(res.header("content-type"), Some("image/webp"));
+    let p3_etag = res.header("etag").expect("etag").to_owned();
+    let webp_bytes = cached_derivative(&app, "photos/p3.jpg", &p3_etag, "webp").await;
+    assert!(
+        contains_subslice(&webp_bytes, &p3),
+        "WebP fallback must keep the source ICC profile"
+    );
+    Image::from_bytes(&webp_bytes).expect("WebP fallback must decode");
+
+    // icc=strip removes the profile, so AVIF is safe again.
+    let strip_url = app
+        .scope(async || {
+            url(
+                "photos/p3.jpg",
+                &Transform::new().width(32).auto_format().strip_icc(true),
+            )
+            .expect("strip url")
+        })
+        .await;
+    let strip = app
+        .get(&strip_url)
+        .header("accept", "image/avif,image/webp,*/*")
+        .await;
+    strip.assert_ok();
+    assert_eq!(strip.header("content-type"), Some("image/avif"));
+
+    // An sRGB profile is AVIF-safe.
+    let srgb_source = jpeg_with_icc(&srgb_icc());
+    let srgb_url = app
+        .scope(async || {
+            storage::disk("local")
+                .expect("local disk")
+                .put("photos/srgb.jpg", Bytes::from(srgb_source))
+                .await
+                .expect("put sRGB jpeg");
+            url("photos/srgb.jpg", &Transform::new().width(32).auto_format()).expect("srgb url")
+        })
+        .await;
+    let srgb = app
+        .get(&srgb_url)
+        .header("accept", "image/avif,image/webp,*/*")
+        .await;
+    srgb.assert_ok();
+    assert_eq!(srgb.header("content-type"), Some("image/avif"));
+
+    // Explicit fm=avif is honoured even for a non-sRGB source (documented limitation).
+    let explicit_avif = app
+        .scope(async || {
+            url(
+                "photos/p3.jpg",
+                &Transform::new().width(32).format(Format::Avif),
+            )
+            .expect("explicit avif url")
+        })
+        .await;
+    let explicit = app
+        .get(&explicit_avif)
+        .header("accept", "image/avif,image/webp,*/*")
+        .await;
+    explicit.assert_ok();
+    assert_eq!(explicit.header("content-type"), Some("image/avif"));
+}
+
+#[tokio::test]
+async fn non_srgb_fallback_warm_request_skips_the_source_fetch() {
+    let app = test_app_with_memory_cache(4_000_000).await;
+    let source = jpeg_with_icc(include_bytes!("fixtures/DisplayP3.icc"));
+    let auto_url = app
+        .scope(async || {
+            let _fake = storage::fake("local");
+            storage::disk("local")
+                .expect("local disk")
+                .put("photos/warm.jpg", Bytes::from(source))
+                .await
+                .expect("put jpeg");
+            url("photos/warm.jpg", &Transform::new().width(32).auto_format()).expect("url")
+        })
+        .await;
+
+    let first = app
+        .get(&auto_url)
+        .header("accept", "image/avif,image/webp,*/*")
+        .await;
+    first.assert_ok();
+    assert_eq!(first.header("content-type"), Some("image/webp"));
+    let etag = first.header("etag").expect("etag").to_owned();
+
+    app.scope(async || {
+        storage::disk("local")
+            .expect("local disk")
+            .delete("photos/warm.jpg")
+            .await
+            .expect("delete source");
+    })
+    .await;
+
+    // Alias resolves the negotiated AVIF key to the cached WebP derivative before the source read.
+    let warm = app
+        .get(&auto_url)
+        .header("accept", "image/avif,image/webp,*/*")
+        .await;
+    warm.assert_ok();
+    assert_eq!(warm.header("content-type"), Some("image/webp"));
+    assert_eq!(warm.header("etag"), Some(etag.as_str()));
+}
+
+#[tokio::test]
+async fn gif_passthrough_strips_xmp_application_extension_and_fails_closed() {
+    let base = animated_gif(3, 24, 16);
+    // Inject an application-extension block `XMP DataXMP` just before the trailer.
+    let xmp_block = {
+        let payload = b"<x:xmpmeta>secret</x:xmpmeta>";
+        let mut block = vec![0x21, 0xFF, 11];
+        block.extend_from_slice(b"XMP DataXMP");
+        let mut offset = 0;
+        while offset < payload.len() {
+            let chunk = &payload[offset..usize::min(offset + 255, payload.len())];
+            block.push(u8::try_from(chunk.len()).expect("chunk fits"));
+            block.extend_from_slice(chunk);
+            offset += chunk.len();
+        }
+        block.push(0);
+        block
+    };
+    let mut with_xmp = base.clone();
+    let trailer = with_xmp.len() - 1;
+    assert_eq!(with_xmp[trailer], 0x3B);
+    with_xmp.splice(trailer..trailer, xmp_block);
+
+    let app = test_app(false).await;
+    let identity_url = app
+        .scope(async || {
+            let _fake = storage::fake("local");
+            storage::disk("local")
+                .expect("local disk")
+                .put("anim/xmp.gif", Bytes::from(with_xmp.clone()))
+                .await
+                .expect("put gif with xmp");
+            storage::disk("local")
+                .expect("local disk")
+                .put(
+                    "anim/truncated.gif",
+                    Bytes::from(with_xmp[..with_xmp.len() - 1].to_vec()),
+                )
+                .await
+                .expect("put truncated gif");
+            (
+                url("anim/xmp.gif", &Transform::new()).expect("identity url"),
+                url("anim/truncated.gif", &Transform::new()).expect("truncated url"),
+            )
+        })
+        .await;
+
+    let res = app.get(&identity_url.0).await;
+    res.assert_ok();
+    assert_eq!(res.header("content-type"), Some("image/gif"));
+    let gif_etag = res.header("etag").expect("etag").to_owned();
+    let sanitised = cached_derivative(&app, "anim/xmp.gif", &gif_etag, "gif").await;
+    assert!(
+        !contains_subslice(&sanitised, b"XMP DataXMP"),
+        "pass-through must drop the XMP application extension"
+    );
+    assert!(
+        contains_subslice(&sanitised, b"NETSCAPE2.0"),
+        "pass-through must keep the loop-count extension"
+    );
+    let frames = GifDecoder::new(Cursor::new(sanitised))
+        .expect("decode sanitised gif")
+        .into_frames()
+        .collect_frames()
+        .expect("frames");
+    assert_eq!(frames.len(), 3, "frames preserved by pass-through");
+
+    // A truncated GIF cannot be walked to its trailer, so pass-through fails closed.
+    app.get(&identity_url.1).await.assert_status(422);
 }

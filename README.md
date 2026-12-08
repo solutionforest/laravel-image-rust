@@ -206,7 +206,7 @@ flowchart LR
 | `filter` | comma-separated: `grayscale`, `sepia`, `invert`, `warm`, `cool`, `vivid`, `vintage`, `noir` | Named filter presets applied in order |
 | `fm` | `auto`, `jpg`, `png`, `webp`, `avif`, `gif`, `bmp` | `auto` negotiates AVIF -> WebP -> fallback + `Vary: Accept` |
 | `q` | `1..=100` | Lossy output quality |
-| `icc` | `strip`, `keep` | Drop or keep the source ICC colour profile (default: keep; EXIF/GPS is always stripped) |
+| `icc` | `strip`, `keep` | Drop or keep the source ICC colour profile (default: keep; EXIF/GPS is always stripped). With `fm=auto` a non-sRGB profile falls back to WebP so the profile survives AVIF's encoder limitation |
 | `anim` | `first` | Explicitly flatten an animated GIF/WebP to its first frame. Without it, identity requests serve the animated original verbatim and GIF→GIF resizes keep every frame |
 | `p` | a name from `IMAGE_PRESETS` | Expands the named preset first; explicit params override it |
 | `exp` | positive unix timestamp | Optional expiry bound into the HMAC; `403` once passed |
@@ -230,6 +230,10 @@ let dpis = srcset_dpr("/img", key, "photos/hero.jpg", &Transform::new().fit(Fit:
 ```
 
 A preset expands before the cache key is hashed, so a preset URL and its explicit equivalent share one cache file, and `exp` is omitted from the cache key so different expiry links reuse the same derivative. In `IMAGE_PRESETS_ONLY=true` mode only `p`, `exp`, and `s` are accepted; raw `w`/`h`/`filter`/... params return `400`, which prevents cache-busting with arbitrary signed variants.
+
+### Derivative Aliases
+
+When the served format differs from the negotiated one — animated fallbacks (`fm=auto` + `Accept: image/webp` serving an animated GIF) and the non-sRGB ICC fallback (AVIF → WebP) — the route writes a tiny `{key_hash}.alias` file beside the derivative. It holds `<format> <serve_hash>` on one ASCII line (and is mirrored in the in-memory cache when enabled), so repeat requests resolve to the real cached derivative and return `304` or the bytes without fetching the source again. Aliases live in the same cache directory, so `image:clear` removes them, and a changed source (size/mtime) produces a new `key_hash` that never reuses a stale alias.
 
 ### Clearing Cached Derivatives
 
@@ -266,8 +270,8 @@ All settings load automatically from environment variables via Laravel Rust's `S
 
 ### Metadata & animation limitations
 
-- EXIF/XMP is never re-encoded. Animated pass-through strips WebP `EXIF`/`XMP ` chunks and, with `icc=strip`, the `ICCP` chunk.
-- The pure-Rust AVIF encoder (and the optional `webp-lossy` C path) cannot embed an ICC profile, so `fm=auto` resolving to AVIF drops the profile. Prefer `fm=webp` / `fm=jpg` when colour fidelity matters, and use `icc=strip` when dropping is intentional.
+- EXIF/XMP is never re-encoded. Animated pass-through strips WebP `EXIF`/`XMP ` chunks and GIF `XMP DataXMP` application extensions (keeping `NETSCAPE2.0` and other blocks), and strips `ICCP` with `icc=strip`. A malformed container that cannot be walked to its end is refused rather than served unsanitised.
+- The pure-Rust AVIF encoder cannot embed an ICC profile. When `fm=auto` (including presets and the default `IMAGE_FORMAT`) resolves to AVIF while `icc` is kept and the source carries a non-sRGB profile (Display P3, Adobe RGB, …), the route serves WebP instead so colours are preserved. An explicit `fm=avif` is still honoured and drops the profile (documented limitation); `icc=strip` makes AVIF safe.
 - Animated GIF and WebP sources are resized frame-by-frame. Rust re-encodes animated WebP sources as animated GIF because its pure WebP encoder is single-frame; use `anim=first` to flatten instead.
 
 > **Progressive JPEG / interlaced PNG:** not supported. The pure-Rust `image` encoders cannot emit progressive or interlaced output, so no `IMAGE_PROGRESSIVE` option is offered. Use a custom `ImageDriver` (e.g. a future `libvips` backend) if you need it.

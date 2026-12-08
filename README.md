@@ -260,13 +260,33 @@ cargo run --release --example bench
 
 | Scenario | Throughput | Latency |
 | --- | :---: | :---: |
-| Decode 6 MP JPEG only | 38.8 img/s | 25.8 ms |
-| Cover 400×400 → JPEG q82 | 32.7 img/s | 30.6 ms |
-| Cover 400×400 → WebP q82 | 32.4 img/s | 30.8 ms |
-| Cover 400×400 + sharpen + contrast + warm → WebP q82 | 31.9 img/s | 31.3 ms |
-| Thumbnail 200×200 → WebP q80 | 33.7 img/s | 29.6 ms |
+| Decode 6 MP JPEG only | 35.1 img/s | 28.5 ms |
+| Cover 400×400 → JPEG q82 | 31.4 img/s | 31.8 ms |
+| Cover 400×400 → WebP q82 | 32.4 img/s | 30.9 ms |
+| Cover 400×400 + sharpen + contrast + warm → WebP q82 | 31.2 img/s | 32.1 ms |
+| Thumbnail 200×200 → WebP q80 | 33.4 img/s | 30.0 ms |
 
-**Reading the numbers:** roughly 80% of each cold request is decoding the 6 MP JPEG. The SIMD Lanczos3 resize plus Rayon-parallel sharpen, contrast, and color-matrix filters add only ~5 ms on top of a bare decode, and WebP encoding costs about the same as JPEG. Once a derivative is cached, the `/img` route serves it without decoding (weak `ETag` + disk cache + singleflight), so steady-state throughput becomes disk/network bound.
+### Same-language comparison
+
+The same end-to-end pipeline implemented with the plain [`image`](https://github.com/image-rs/image) crate (`imageops::resize` with Lanczos3 + JPEG encode), i.e. without this crate's SIMD resizer, orientation, and filter pipeline:
+
+| Implementation (decode + cover 400×400 → JPEG q82) | Latency | Throughput |
+| --- | :---: | :---: |
+| **`solutionforest/laravel-image-rust`** | **31.8 ms** | **31.4 img/s** |
+| Plain `image` crate (`imageops::resize`) | 61.4 ms | 16.3 img/s |
+
+→ **1.93× faster** than the stock `image` crate for the same resize + encode work, thanks to `fast_image_resize`'s SIMD Lanczos3 (+ Rayon-parallel filters).
+
+### Cross-language comparison
+
+Same machine, same 3000×2000 JPEG source, same “cover 400×400 → JPEG q82” workload, comparing the two sibling libraries:
+
+| Implementation | Latency | Throughput | Relative |
+| --- | :---: | :---: | :---: |
+| **Rust** (`laravel-image-rust`, this repo) | **31.8 ms** | **31.4 img/s** | **1.0×** |
+| Go (`laravel-image-go`) | 169.9 ms | 5.9 img/s | 5.3× slower |
+
+**Reading the numbers:** roughly 90% of each cold request is decoding the 6 MP JPEG. The SIMD Lanczos3 resize plus Rayon-parallel sharpen, contrast, and color-matrix filters add only ~3 ms on top of a bare decode, and WebP encoding costs about the same as JPEG. Once a derivative is cached, the `/img` route serves it without decoding (weak `ETag` + disk cache + singleflight), so steady-state throughput becomes disk/network bound. The Go sibling is slower here because its zero-CGO path eagerly normalises every source into an `NRGBA` buffer and uses a pure-Go resampler — the deliberate cost of `CGO_ENABLED=0` portability.
 
 The performance philosophy mirrors `imgproxy`/`imagor`: keep pixel work allocation-free and parallel, never decode the same source twice concurrently (singleflight), and always cache the derivative. These are single-machine micro-benchmarks for regression tracking, not absolute server capacity.
 

@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 
 use crate::format::{Format, OutputFormat};
+use crate::icc::SourceIcc;
 use crate::image::{Image, hex_prefix};
 use crate::memcache;
 use crate::transform::{AnimationMode, Transform, normalize_path, sign, valid_preset_name, verify};
@@ -357,7 +358,27 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         output_quality,
         strip_icc,
     );
-    let etag_value = format!("W/\"{key_hash}\"");
+    let cache = resolve_disk(config.cache_disk.as_deref())?;
+    let cache_root = config.cache_path.trim_matches('/');
+
+    // A derivative alias maps the negotiated key to a different served format/hash (animated and
+    // ICC fallbacks). Resolve it BEFORE the conditional and cache checks so warm requests get a
+    // 304 or the cached derivative without fetching the source again.
+    let alias_path = alias_file(cache_root, &path, &key_hash);
+    let serve_ctx = ServeContext {
+        cache_root,
+        path: &path,
+        config: &config,
+        max_age,
+        vary_accept,
+    };
+    let mut served = load_alias(&cache, mem_limit, &alias_path)
+        .await
+        .unwrap_or_else(|| Alias {
+            format: output_format,
+            hash: key_hash.clone(),
+        });
+    let mut etag_value = format!("W/\"{}\"", served.hash);
 
     if if_none_match_hit(request.headers().get(header::IF_NONE_MATCH), &etag_value) {
         return Ok(not_modified_response(
@@ -367,29 +388,27 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
             vary_accept,
         ));
     }
-
-    let cache = resolve_disk(config.cache_disk.as_deref())?;
-    let cache_root = config.cache_path.trim_matches('/');
-    let cache_file = format!(
-        "{cache_root}/{path}/{key_hash}.{}",
-        output_format.extension()
-    );
-
-    let response_meta = ResponseMeta {
-        format: output_format,
-        key_hash: &key_hash,
-        config: &config,
-        max_age,
-        vary_accept,
-    };
-    if let Some(response) = cached_derivative(&cache, mem_limit, &cache_file, &response_meta).await
-    {
+    if let Some(response) = serve_from_cache(&cache, mem_limit, &serve_ctx, &served).await {
         return Ok(response);
     }
 
-    let _flight_guard = acquire_flight(&cache_file).await;
-    if let Some(response) = cached_derivative(&cache, mem_limit, &cache_file, &response_meta).await
+    let _flight_guard = acquire_flight(&key_hash).await;
+    // A concurrent winner may have written the alias and derivative while we waited.
+    if let Some(alias) = load_alias(&cache, mem_limit, &alias_path).await
+        && alias.hash != served.hash
     {
+        served = alias;
+        etag_value = format!("W/\"{}\"", served.hash);
+        if if_none_match_hit(request.headers().get(header::IF_NONE_MATCH), &etag_value) {
+            return Ok(not_modified_response(
+                &etag_value,
+                &config,
+                max_age,
+                vary_accept,
+            ));
+        }
+    }
+    if let Some(response) = serve_from_cache(&cache, mem_limit, &serve_ctx, &served).await {
         return Ok(response);
     }
 
@@ -464,8 +483,25 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         }
     }
 
-    // A negotiated/defaulted format can resolve to a different effective format for animation.
-    // Recompute the cache key/file so the bytes are stored and labelled under the real format.
+    // ICC fallback: a negotiated/defaulted AVIF cannot carry a non-sRGB colour profile, so serve
+    // WebP (the next accepted format) instead. An explicit `fm=avif` is honoured as before.
+    let negotiated_auto = matches!(transform.output_format(), None | Some(OutputFormat::Auto));
+    if job == Job::Normal
+        && serve_format == Format::Avif
+        && !strip_icc
+        && negotiated_auto
+        && crate::icc::source_icc(&raw_bytes) == SourceIcc::NonSrgb
+    {
+        let fallback = config
+            .format
+            .or_else(|| Format::from_path(&path))
+            .unwrap_or(Format::Jpeg);
+        serve_format = Format::Avif.apply_icc_fallback(accept, fallback, SourceIcc::NonSrgb, true);
+    }
+
+    // A negotiated/defaulted format can resolve to a different effective format (animation or ICC
+    // fallback). Recompute the cache key/file so the bytes are stored and labelled under the real
+    // format, and record the alias on the negotiated key so warm requests skip the source fetch.
     let serve_hash = if serve_format == output_format {
         key_hash.clone()
     } else {
@@ -479,41 +515,45 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
             strip_icc,
         )
     };
-    let serve_file = if serve_format == output_format {
-        cache_file.clone()
-    } else {
-        format!(
-            "{cache_root}/{path}/{serve_hash}.{}",
-            serve_format.extension()
-        )
+    let serve_file = format!(
+        "{cache_root}/{path}/{serve_hash}.{}",
+        serve_format.extension()
+    );
+    let served_alias = Alias {
+        format: serve_format,
+        hash: serve_hash.clone(),
     };
-    if serve_hash != key_hash {
-        let meta = ResponseMeta {
-            format: serve_format,
-            key_hash: &serve_hash,
-            config: &config,
-            max_age,
-            vary_accept,
-        };
-        if let Some(response) = cached_derivative(&cache, mem_limit, &serve_file, &meta).await {
-            return Ok(response);
-        }
+    if serve_hash != key_hash
+        && let Some(response) = serve_from_cache(&cache, mem_limit, &serve_ctx, &served_alias).await
+    {
+        store_alias(&cache, mem_limit, &alias_path, &served_alias).await;
+        return Ok(response);
     }
 
     if job == Job::Passthrough {
-        // Strip EXIF/XMP (always) and ICC (when requested) from WebP; GIF has neither in practice.
-        let bytes = if animation.format == Format::Webp {
-            Bytes::from(
+        // Strip EXIF/XMP with the container sanitisers; fail closed on malformed containers.
+        let bytes = match animation.format {
+            Format::Webp => Bytes::from(
                 crate::animation::sanitize_webp(&raw_bytes, strip_icc).ok_or_else(|| {
                     Error::Decode(
                         "malformed animated WebP container; refusing to pass through unsanitised metadata"
                             .to_owned(),
                     )
                 })?,
-            )
-        } else {
-            raw_bytes
+            ),
+            Format::Gif => Bytes::from(crate::animation::sanitize_gif(&raw_bytes).ok_or_else(
+                || {
+                    Error::Decode(
+                        "malformed GIF container; refusing to pass through unsanitised metadata"
+                            .to_owned(),
+                    )
+                },
+            )?),
+            _ => raw_bytes,
         };
+        if serve_hash != key_hash {
+            store_alias(&cache, mem_limit, &alias_path, &served_alias).await;
+        }
         memcache::put(mem_limit, &serve_file, bytes.clone());
         let _ = cache.put(&serve_file, bytes.clone()).await;
         return Ok(cached_response(
@@ -561,6 +601,9 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
     .map_err(|e| Error::Encode(format!("image worker panicked: {e}")))??;
 
     let bytes = Bytes::from(encoded);
+    if serve_hash != key_hash {
+        store_alias(&cache, mem_limit, &alias_path, &served_alias).await;
+    }
     memcache::put(mem_limit, &serve_file, bytes.clone());
     let _ = cache.put(&serve_file, bytes.clone()).await;
 
@@ -653,40 +696,104 @@ async fn source_metadata(mem_limit: u64, source: &Disk, path: &str) -> laravel::
     Ok((metadata.size, modified))
 }
 
-/// Response headers shared by every derivative served for one request.
-struct ResponseMeta<'a> {
+/// A derivative alias: the format and hash actually served for a negotiated key, written when the
+/// served format differs from the negotiated one (animated and ICC fallbacks).
+#[derive(Clone, Debug)]
+struct Alias {
     format: Format,
-    key_hash: &'a str,
+    hash: String,
+}
+
+/// Borrowed request-scoped values needed to build a derivative response.
+struct ServeContext<'a> {
+    cache_root: &'a str,
+    path: &'a str,
     config: &'a ImageConfig,
     max_age: u32,
     vary_accept: bool,
 }
 
-impl ResponseMeta<'_> {
-    fn respond(&self, bytes: Bytes) -> Response {
-        cached_response(
-            bytes,
-            self.format,
-            self.key_hash,
-            self.config,
-            self.max_age,
-            self.vary_accept,
-        )
-    }
+/// Path of the alias file stored beside a derivative for a negotiated `key_hash`.
+fn alias_file(cache_root: &str, path: &str, key_hash: &str) -> String {
+    format!("{cache_root}/{path}/{key_hash}.alias")
 }
 
-async fn cached_derivative(
+/// Encodes an alias as one ASCII line: `<format> <hash>\n`.
+fn encode_alias(alias: &Alias) -> Bytes {
+    Bytes::from(format!("{} {}\n", alias.format.as_str(), alias.hash))
+}
+
+/// Parses an alias line, rejecting anything that is not a known format plus a hex hash.
+fn parse_alias(bytes: &[u8]) -> Option<Alias> {
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    let (format, hash) = text.split_once(' ')?;
+    let format = format.parse::<Format>().ok()?;
+    if hash.is_empty() || hash.len() > 128 || !hash.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(Alias {
+        format,
+        hash: hash.to_owned(),
+    })
+}
+
+/// Loads an alias from the in-memory cache, then the derivative cache disk.
+async fn load_alias(cache: &Disk, mem_limit: u64, alias_path: &str) -> Option<Alias> {
+    if let Some(bytes) = memcache::get(mem_limit, alias_path)
+        && let Some(alias) = parse_alias(&bytes)
+    {
+        return Some(alias);
+    }
+    if let Ok(bytes) = cache.get(alias_path).await
+        && let Some(alias) = parse_alias(&bytes)
+    {
+        memcache::put(mem_limit, alias_path, bytes);
+        return Some(alias);
+    }
+    None
+}
+
+/// Persists an alias beside the derivative, best-effort on the disk but always in memory.
+async fn store_alias(cache: &Disk, mem_limit: u64, alias_path: &str, alias: &Alias) {
+    let bytes = encode_alias(alias);
+    memcache::put(mem_limit, alias_path, bytes.clone());
+    let _ = cache.put(alias_path, bytes).await;
+}
+
+/// Serves a cached derivative for `alias` from memory or disk, if present.
+async fn serve_from_cache(
     cache: &Disk,
     mem_limit: u64,
-    cache_file: &str,
-    meta: &ResponseMeta<'_>,
+    ctx: &ServeContext<'_>,
+    alias: &Alias,
 ) -> Option<Response> {
-    if let Some(cached) = memcache::get(mem_limit, cache_file) {
-        return Some(meta.respond(cached));
+    let cache_file = format!(
+        "{}/{}/{}.{}",
+        ctx.cache_root,
+        ctx.path,
+        alias.hash,
+        alias.format.extension()
+    );
+    if let Some(cached) = memcache::get(mem_limit, &cache_file) {
+        return Some(cached_response(
+            cached,
+            alias.format,
+            &alias.hash,
+            ctx.config,
+            ctx.max_age,
+            ctx.vary_accept,
+        ));
     }
-    if let Ok(cached) = cache.get(cache_file).await {
-        memcache::put(mem_limit, cache_file, cached.clone());
-        return Some(meta.respond(cached));
+    if let Ok(cached) = cache.get(&cache_file).await {
+        memcache::put(mem_limit, &cache_file, cached.clone());
+        return Some(cached_response(
+            cached,
+            alias.format,
+            &alias.hash,
+            ctx.config,
+            ctx.max_age,
+            ctx.vary_accept,
+        ));
     }
     None
 }

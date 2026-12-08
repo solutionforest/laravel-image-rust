@@ -6,6 +6,7 @@ use std::str::FromStr;
 use image::ImageFormat;
 
 use crate::Error;
+use crate::icc::SourceIcc;
 
 /// Supported raster image formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -118,6 +119,65 @@ impl Format {
             fallback
         }
     }
+
+    /// Negotiates like [`Format::negotiate_accept`], then avoids AVIF when the source carries a
+    /// non-sRGB ICC profile and profiles are being kept (the AVIF encoders cannot embed ICC).
+    ///
+    /// AVIF sources with a non-sRGB profile fall back to WebP when the client accepts it,
+    /// otherwise to `fallback` (never AVIF, which would keep dropping the profile).
+    #[must_use]
+    pub fn negotiate_accept_with_icc(
+        accept: Option<&str>,
+        fallback: Self,
+        source_icc: SourceIcc,
+        keep_icc: bool,
+    ) -> Self {
+        Self::negotiate_accept(accept, fallback)
+            .apply_icc_fallback(accept, fallback, source_icc, keep_icc)
+    }
+
+    /// Applies the ICC-safety fallback to an already resolved format.
+    #[must_use]
+    pub(crate) fn apply_icc_fallback(
+        self,
+        accept: Option<&str>,
+        fallback: Self,
+        source_icc: SourceIcc,
+        keep_icc: bool,
+    ) -> Self {
+        if self != Self::Avif || !keep_icc || source_icc != SourceIcc::NonSrgb {
+            return self;
+        }
+        if accepts_media(accept, "image/webp") {
+            Self::Webp
+        } else if fallback != Self::Avif {
+            fallback
+        } else {
+            Self::Webp
+        }
+    }
+}
+
+/// Returns whether `mime` appears in an `Accept` header with a non-zero quality weight.
+fn accepts_media(accept: Option<&str>, mime: &str) -> bool {
+    let Some(header) = accept else {
+        return false;
+    };
+    header.split(',').any(|entry| {
+        let mut parts = entry.split(';');
+        let media = parts.next().map(str::trim).unwrap_or_default();
+        if !media.eq_ignore_ascii_case(mime) {
+            return false;
+        }
+        !parts.any(|param| {
+            let param = param.trim();
+            param
+                .strip_prefix("q=")
+                .or_else(|| param.strip_prefix("Q="))
+                .and_then(|q| q.trim().parse::<f32>().ok())
+                .is_some_and(|q| q <= 0.0)
+        })
+    })
 }
 
 impl FromStr for Format {

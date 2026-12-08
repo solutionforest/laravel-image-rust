@@ -271,12 +271,24 @@ impl ImageDriver for PureRustDriver {
             Format::Webp => {
                 #[cfg(feature = "webp-lossy")]
                 {
-                    // The libwebp binding does not expose ICC embedding, so only the pure-Rust
-                    // lossless encoder preserves the profile.
+                    // The libwebp binding does not expose ICC embedding, so inject the profile
+                    // into the RIFF container ourselves on the lossy path.
                     if q < 100 {
                         let encoder = webp::Encoder::from_rgba(image.as_raw(), w, h);
                         let mem = encoder.encode(f32::from(q));
-                        return Ok(mem.to_vec());
+                        let webp_bytes = mem.to_vec();
+                        return match icc {
+                            Some(profile) => {
+                                crate::animation::embed_webp_icc(&webp_bytes, profile, w, h)
+                                    .ok_or_else(|| {
+                                        Error::Encode(
+                                            "failed to embed ICC profile into lossy WebP"
+                                                .to_owned(),
+                                        )
+                                    })
+                            }
+                            None => Ok(webp_bytes),
+                        };
                     }
                 }
                 let mut encoder = WebPEncoder::new_lossless(&mut out);

@@ -258,6 +258,68 @@ fn encode_gif(mut frames: Vec<Frame>, loop_count: LoopCount) -> Result<Vec<u8>, 
     image.encode(Format::Gif, 100)
 }
 
+/// Removes application-extension blocks whose identifier is `XMP DataXMP`, keeping
+/// `NETSCAPE2.0` and every other block, and rewrites the container up to its trailer.
+///
+/// Fails closed: returns `None` when the block structure cannot be walked to the trailer, because
+/// a malformed GIF may hide metadata that could not be removed.
+pub(crate) fn sanitize_gif(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 13 || (&bytes[0..6] != b"GIF87a" && &bytes[0..6] != b"GIF89a") {
+        return None;
+    }
+    let packed = *bytes.get(10)?;
+    let mut header_end = 13usize;
+    if packed & 0x80 != 0 {
+        let entries = 1_usize << (u32::from(packed & 0x07) + 1);
+        header_end = header_end.checked_add(entries.checked_mul(3)?)?;
+    }
+    if header_end > bytes.len() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(bytes.get(..header_end)?);
+
+    let mut pos = header_end;
+    let mut reached_trailer = false;
+    while pos < bytes.len() {
+        match *bytes.get(pos)? {
+            0x3B => {
+                out.push(0x3B);
+                reached_trailer = true;
+                break;
+            }
+            0x21 => {
+                let label = *bytes.get(pos + 1)?;
+                let mut cursor = pos.checked_add(2)?;
+                cursor = skip_sub_blocks(bytes, cursor)?;
+                let is_xmp_app = label == 0xFF
+                    && bytes.get(pos + 2) == Some(&11)
+                    && bytes.get(pos + 3..pos + 14) == Some(b"XMP DataXMP".as_slice());
+                if !is_xmp_app {
+                    out.extend_from_slice(bytes.get(pos..cursor)?);
+                }
+                pos = cursor;
+            }
+            0x2C => {
+                let descriptor = bytes.get(pos + 1..pos + 10)?;
+                let local_packed = descriptor[8];
+                let mut cursor = pos.checked_add(10)?;
+                if local_packed & 0x80 != 0 {
+                    let entries = 1_usize << (u32::from(local_packed & 0x07) + 1);
+                    cursor = cursor.checked_add(entries.checked_mul(3)?)?;
+                }
+                cursor = cursor.checked_add(1)?;
+                cursor = skip_sub_blocks(bytes, cursor)?;
+                out.extend_from_slice(bytes.get(pos..cursor)?);
+                pos = cursor;
+            }
+            _ => return None,
+        }
+    }
+    if reached_trailer { Some(out) } else { None }
+}
+
 /// Strips EXIF/XMP chunks from a WebP (always) and its ICC profile (`strip_icc`), updating the
 /// `VP8X` feature flags and RIFF size. Non-WebP input is returned unchanged.
 ///
@@ -301,6 +363,54 @@ pub(crate) fn sanitize_webp(bytes: &[u8], strip_icc: bool) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Embeds an ICC profile into a WebP produced by a codec that cannot set it itself (the optional
+/// `webp-lossy` libwebp path), creating or patching the `VP8X` extended-format header.
+///
+/// Returns `None` when the RIFF container cannot be parsed.
+pub(crate) fn embed_webp_icc(bytes: &[u8], icc: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    if icc.is_empty() {
+        return Some(bytes.to_vec());
+    }
+    let chunks = parse_riff_chunks(bytes)?;
+    let mut out = Vec::with_capacity(bytes.len().saturating_add(icc.len() + 32));
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(b"WEBP");
+    let mut wrote_header = false;
+    for (fourcc, payload) in chunks {
+        if fourcc == b"ICCP" {
+            continue;
+        }
+        if fourcc == b"VP8X" {
+            let mut patched = payload.to_vec();
+            if let Some(flags) = patched.first_mut() {
+                *flags |= 0x20;
+            }
+            append_riff_chunk(&mut out, fourcc, &patched);
+            append_riff_chunk(&mut out, b"ICCP", icc);
+            wrote_header = true;
+        } else {
+            append_riff_chunk(&mut out, fourcc, payload);
+        }
+    }
+    if !wrote_header {
+        // libwebp's simple lossy output has no VP8X chunk; prepend one before the image chunk.
+        let mut header = vec![0u8; 10];
+        header[0] = 0x20; // ICC flag
+        header[4..7].copy_from_slice(&width.saturating_sub(1).to_le_bytes()[..3]);
+        header[7..10].copy_from_slice(&height.saturating_sub(1).to_le_bytes()[..3]);
+        let mut rebuilt = Vec::with_capacity(out.len() + 18);
+        rebuilt.extend_from_slice(&out[..12]);
+        append_riff_chunk(&mut rebuilt, b"VP8X", &header);
+        append_riff_chunk(&mut rebuilt, b"ICCP", icc);
+        rebuilt.extend_from_slice(&out[12..]);
+        out = rebuilt;
+    }
+    let riff_size = u32::try_from(out.len().saturating_sub(8)).unwrap_or(u32::MAX);
+    out[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    Some(out)
+}
+
 fn parse_riff_chunks(bytes: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return None;
@@ -333,7 +443,7 @@ fn append_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8], payload: &[u8]) {
 
 #[cfg(test)]
 mod sanitize_tests {
-    use super::{append_riff_chunk, sanitize_webp};
+    use super::{append_riff_chunk, sanitize_gif, sanitize_webp};
 
     fn webp_with_exif() -> Vec<u8> {
         let mut out = b"RIFF\0\0\0\0WEBP".to_vec();
@@ -356,5 +466,48 @@ mod sanitize_tests {
         let full = webp_with_exif();
         // The trailing EXIF chunk now claims more bytes than exist.
         assert!(sanitize_webp(&full[..full.len() - 3], false).is_none());
+    }
+
+    fn looping_gif_with_xmp() -> Vec<u8> {
+        use image::codecs::gif::{GifEncoder, Repeat};
+        use image::{Delay, Frame, RgbaImage};
+        let mut out = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut out);
+            encoder.set_repeat(Repeat::Infinite).unwrap();
+            let frames: Vec<Frame> = (0..2)
+                .map(|i| {
+                    Frame::from_parts(
+                        RgbaImage::from_pixel(16, 12, image::Rgba([i * 40, 10, 20, 255])),
+                        0,
+                        0,
+                        Delay::from_numer_denom_ms(100, 1),
+                    )
+                })
+                .collect();
+            encoder.encode_frames(frames).unwrap();
+        }
+        let mut block = vec![0x21, 0xFF, 11];
+        block.extend_from_slice(b"XMP DataXMP");
+        block.extend_from_slice(&[3, b'a', b'b', b'c', 0]);
+        let trailer = out.len() - 1;
+        assert_eq!(out[trailer], 0x3B);
+        out.splice(trailer..trailer, block);
+        out
+    }
+
+    #[test]
+    fn strips_xmp_application_extension_and_keeps_netscape() {
+        let clean = sanitize_gif(&looping_gif_with_xmp()).expect("well-formed gif");
+        assert!(!clean.windows(11).any(|w| w == b"XMP DataXMP"));
+        assert!(clean.windows(11).any(|w| w == b"NETSCAPE2.0"));
+        assert_eq!(clean.last(), Some(&0x3B));
+    }
+
+    #[test]
+    fn gif_without_trailer_fails_closed() {
+        let full = looping_gif_with_xmp();
+        // Drop the trailer: the container can no longer be walked to its end.
+        assert!(sanitize_gif(&full[..full.len() - 1]).is_none());
     }
 }

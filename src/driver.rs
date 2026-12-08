@@ -1,0 +1,195 @@
+//! Pluggable image driver and custom transformation contracts.
+
+use std::fmt;
+use std::io::Cursor;
+
+use image::codecs::avif::AvifEncoder;
+use image::codecs::bmp::BmpEncoder;
+use image::codecs::gif::GifEncoder;
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::codecs::webp::WebPEncoder;
+use image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageReader, RgbaImage};
+
+use crate::Error;
+use crate::format::Format;
+
+/// Output of decoding image bytes through an [`ImageDriver`].
+#[derive(Clone, Debug)]
+pub struct DecodedImage {
+    /// Decoded RGBA pixel buffer (already EXIF-oriented).
+    pub rgba: RgbaImage,
+    /// Detected source format.
+    pub format: Format,
+}
+
+/// Custom image transformation hook (equivalent to Laravel PHP's `Transformation` contract).
+///
+/// Implement this trait to plug domain-specific filters, overlays, or pixel algorithms into an
+/// [`crate::Image`] chain via [`crate::Image::transform`].
+pub trait Transformation: fmt::Debug + Send + Sync {
+    /// Mutates the RGBA pixel buffer in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] if the transformation fails.
+    fn apply(&self, image: &mut RgbaImage) -> Result<(), Error>;
+}
+
+/// Backend driver responsible for decoding, inspecting, and encoding image bytes.
+///
+/// The default [`PureRustDriver`] has zero native C dependencies. Applications needing custom
+/// codecs or `libvips` can implement this trait and attach it via [`crate::Image::with_driver`].
+pub trait ImageDriver: fmt::Debug + Send + Sync {
+    /// Reads dimensions from the image header without performing a full pixel decode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Decode`] or [`Error::UnsupportedFormat`] if the header is invalid.
+    fn dimensions(&self, bytes: &[u8]) -> Result<(u32, u32), Error>;
+
+    /// Decodes `bytes` into an EXIF-oriented RGBA buffer, enforcing `max_pixels` before allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TooLarge`], [`Error::UnsupportedFormat`], or [`Error::Decode`].
+    fn decode(&self, bytes: &[u8], max_pixels: u64) -> Result<DecodedImage, Error>;
+
+    /// Encodes `image` in `format` with `quality` (`1..=100`, clamped by the driver).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encode`] if encoding fails.
+    fn encode(&self, image: &RgbaImage, format: Format, quality: u8) -> Result<Vec<u8>, Error>;
+}
+
+/// Default pure-Rust image driver (MIT/Apache-2.0 codecs, `#![forbid(unsafe_code)]`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PureRustDriver;
+
+impl ImageDriver for PureRustDriver {
+    fn dimensions(&self, bytes: &[u8]) -> Result<(u32, u32), Error> {
+        let reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| Error::Decode(e.to_string()))?;
+        let Some(img_fmt) = reader.format() else {
+            return Err(Error::UnsupportedFormat(
+                "could not detect image format from bytes".to_owned(),
+            ));
+        };
+        let _ = Format::from_image_format(img_fmt)?;
+        reader
+            .into_dimensions()
+            .map_err(|e| Error::Decode(e.to_string()))
+    }
+
+    fn decode(&self, bytes: &[u8], max_pixels: u64) -> Result<DecodedImage, Error> {
+        let reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| Error::Decode(e.to_string()))?;
+        let Some(img_fmt) = reader.format() else {
+            return Err(Error::UnsupportedFormat(
+                "could not detect image format from bytes".to_owned(),
+            ));
+        };
+        let format = Format::from_image_format(img_fmt)?;
+
+        let mut decoder = reader
+            .into_decoder()
+            .map_err(|e| Error::Decode(e.to_string()))?;
+        let (w, h) = decoder.dimensions();
+        let total = u64::from(w) * u64::from(h);
+        if total > max_pixels {
+            return Err(Error::TooLarge {
+                width: w,
+                height: h,
+                max_pixels,
+            });
+        }
+        let orientation = decoder.orientation().ok();
+        let mut dynamic =
+            DynamicImage::from_decoder(decoder).map_err(|e| Error::Decode(e.to_string()))?;
+        if let Some(orientation) = orientation {
+            dynamic.apply_orientation(orientation);
+        }
+
+        Ok(DecodedImage {
+            rgba: dynamic.to_rgba8(),
+            format,
+        })
+    }
+
+    fn encode(&self, image: &RgbaImage, format: Format, quality: u8) -> Result<Vec<u8>, Error> {
+        let q = quality.clamp(1, 100);
+        let (w, h) = image.dimensions();
+        let mut out = Vec::new();
+
+        match format {
+            Format::Jpeg => {
+                // Flatten alpha onto white for JPEG.
+                let rgb = flatten_to_rgb(image, [255, 255, 255]);
+                let encoder = JpegEncoder::new_with_quality(&mut out, q);
+                encoder
+                    .write_image(&rgb, w, h, ColorType::Rgb8.into())
+                    .map_err(|e| Error::Encode(e.to_string()))?;
+            }
+            Format::Png => {
+                let encoder = PngEncoder::new(&mut out);
+                encoder
+                    .write_image(image.as_raw(), w, h, ColorType::Rgba8.into())
+                    .map_err(|e| Error::Encode(e.to_string()))?;
+            }
+            Format::Webp => {
+                #[cfg(feature = "webp-lossy")]
+                {
+                    if q < 100 {
+                        let encoder = webp::Encoder::from_rgba(image.as_raw(), w, h);
+                        let mem = encoder.encode(f32::from(q));
+                        return Ok(mem.to_vec());
+                    }
+                }
+                let encoder = WebPEncoder::new_lossless(&mut out);
+                encoder
+                    .write_image(image.as_raw(), w, h, ColorType::Rgba8.into())
+                    .map_err(|e| Error::Encode(e.to_string()))?;
+            }
+            Format::Avif => {
+                // Speed 6 balances fast on-the-fly encoding with good compression.
+                let encoder = AvifEncoder::new_with_speed_quality(&mut out, 6, q);
+                encoder
+                    .write_image(image.as_raw(), w, h, ColorType::Rgba8.into())
+                    .map_err(|e| Error::Encode(e.to_string()))?;
+            }
+            Format::Gif => {
+                let mut encoder = GifEncoder::new(&mut out);
+                encoder
+                    .encode(image.as_raw(), w, h, ColorType::Rgba8.into())
+                    .map_err(|e| Error::Encode(e.to_string()))?;
+            }
+            Format::Bmp => {
+                let encoder = BmpEncoder::new(&mut out);
+                encoder
+                    .write_image(image.as_raw(), w, h, ColorType::Rgba8.into())
+                    .map_err(|e| Error::Encode(e.to_string()))?;
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+fn flatten_to_rgb(image: &RgbaImage, bg: [u8; 3]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(image.width() as usize * image.height() as usize * 3);
+    for px in image.as_raw().as_chunks::<4>().0 {
+        let a = u16::from(px[3]);
+        if a == 255 {
+            rgb.extend_from_slice(&px[0..3]);
+        } else {
+            let inv = 255 - a;
+            rgb.push(((u16::from(px[0]) * a + u16::from(bg[0]) * inv + 127) / 255) as u8);
+            rgb.push(((u16::from(px[1]) * a + u16::from(bg[1]) * inv + 127) / 255) as u8);
+            rgb.push(((u16::from(px[2]) * a + u16::from(bg[2]) * inv + 127) / 255) as u8);
+        }
+    }
+    rgb
+}

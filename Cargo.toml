@@ -1,0 +1,51 @@
+[package]
+name = "solutionforest-laravel-image"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Dynamic image manipulation library for Laravel Rust: fluent Laravel-parity API, filters, and signed on-the-fly URL transforms"
+authors = ["Solution Forest Limited"]
+license = "MIT"
+repository = "https://github.com/solutionforest/laravel-image-rust"
+readme = "README.md"
+keywords = ["laravel", "image", "resize", "filters", "dynamic"]
+categories = ["multimedia::images", "web-programming"]
+
+[lib]
+name = "laravel_image"
+
+[features]
+default = []
+# Lossy WebP encoding via libwebp (BSD-3-Clause; requires a C compiler).
+webp-lossy = ["dep:webp"]
+
+[dependencies]
+base64 = "0.22"
+fast_image_resize = { version = "6.2", features = ["image", "rayon"] }
+hmac = "0.13"
+image = { version = "0.25.10", default-features = false, features = ["rayon", "jpeg", "png", "gif", "webp", "avif", "bmp"] }
+laravel = { package = "laravel-rust", version = "0.2", default-features = false }
+rayon = "1.10"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["sync", "fs", "rt"] }
+webp = { version = "0.3", default-features = false, optional = true }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+module_name_repetitions = "allow"
+unused_async_trait_impl = "allow"

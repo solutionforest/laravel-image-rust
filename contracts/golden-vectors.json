@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "vectors": [
+    {
+      "name": "basic_cover_webp",
+      "key": "test-signing-key-32-bytes-secret!",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "fm=webp&h=600&fit=cover&w=800&q=80",
+      "canonical_query": "w=800&h=600&fit=cover&fm=webp&q=80",
+      "signature": "b4e39d4d6b8bd73462fc7e743e7d0fd3"
+    },
+    {
+      "name": "dynamic_filters_and_adjustments",
+      "key": "test-signing-key-32-bytes-secret!",
+      "path": "uploads/portrait.png",
+      "normalized_path": "uploads/portrait.png",
+      "input_query": "w=600&dpr=2&crop=500,400,10,20&sharpen=15&contrast=20&brightness=-10&gamma=1.25&saturation=15&blur=3&filter=warm,vintage&fm=auto&q=85",
+      "canonical_query": "w=600&dpr=2&crop=500,400,10,20&sharpen=15&contrast=20&brightness=-10&gamma=1.25&saturation=15&blur=3&filter=warm,vintage&fm=auto&q=85",
+      "signature": "14cb9f2f62759438be969561cba98cc8"
+    },
+    {
+      "name": "contain_dominant_rotate_flip_focal",
+      "key": "another-secret-key",
+      "path": "/gallery/sunset.jpg",
+      "normalized_path": "gallery/sunset.jpg",
+      "input_query": "w=400&h=400&fit=contain&pos=0.50,0.30&bg=dominant&rot=90&flip=hv&pixelate=8",
+      "canonical_query": "w=400&h=400&fit=contain&pos=0.50,0.30&bg=dominant&rot=90&flip=hv&pixelate=8",
+      "signature": "8f8094c947400858d87ea6f3fe9954f9"
+    },
+    {
+      "name": "defaults_stripped",
+      "key": "another-secret-key",
+      "path": "avatars/u1.jpg",
+      "normalized_path": "avatars/u1.jpg",
+      "input_query": "fit=scale-down&dpr=1&pos=center&rot=0&gamma=1.0",
+      "canonical_query": "",
+      "signature": "77a99c0915c5f2490f5de60dc2bcc2af"
+    }
+  ]
+}

@@ -1,0 +1,1130 @@
+//! Fluent image manipulation API with Laravel PHP 13 parity and rich filters.
+
+use std::fmt;
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use fast_image_resize::images::{Image as FirImage, ImageRef as FirImageRef};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use image::{Rgba, RgbaImage};
+use laravel::storage::{self, Bytes};
+use sha2::{Digest, Sha256};
+
+use crate::color::{Background, Color, dominant_color};
+use crate::driver::{ImageDriver, PureRustDriver, Transformation};
+use crate::filters::{self, Filter};
+use crate::format::Format;
+use crate::route::ImageResponse;
+use crate::{Error, max_pixels};
+
+/// Default maximum decoded or output pixel count (40 megapixels).
+pub const DEFAULT_MAX_PIXELS: u64 = 40_000_000;
+
+/// Default lossy output quality (`1..=100`).
+pub const DEFAULT_QUALITY: u8 = 80;
+
+/// Anchor or focal point for cropping (`cover`), positioning (`contain`), and watermarking (`place`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Position {
+    /// Center of the image (`50%, 50%`).
+    #[default]
+    Center,
+    /// Top center (`50%, 0%`).
+    Top,
+    /// Bottom center (`50%, 100%`).
+    Bottom,
+    /// Middle left (`0%, 50%`).
+    Left,
+    /// Middle right (`100%, 50%`).
+    Right,
+    /// Top-left corner (`0%, 0%`).
+    TopLeft,
+    /// Top-right corner (`100%, 0%`).
+    TopRight,
+    /// Bottom-left corner (`0%, 100%`).
+    BottomLeft,
+    /// Bottom-right corner (`100%, 100%`).
+    BottomRight,
+    /// Custom focal point in percentage hundredths (`x: 0..=100`, `y: 0..=100`).
+    Focal {
+        /// Horizontal focal coordinate (`0` = left, `100` = right).
+        x: u8,
+        /// Vertical focal coordinate (`0` = top, `100` = bottom).
+        y: u8,
+    },
+}
+
+impl Position {
+    /// Creates a focal position from normalized `0.0..=1.0` coordinates.
+    #[must_use]
+    pub fn focal(x: f32, y: f32) -> Self {
+        Self::Focal {
+            x: (x.clamp(0.0, 1.0) * 100.0).round() as u8,
+            y: (y.clamp(0.0, 1.0) * 100.0).round() as u8,
+        }
+    }
+
+    /// Returns normalized `(fx, fy)` ratios in `0.0..=1.0`.
+    #[must_use]
+    pub fn ratios(self) -> (f64, f64) {
+        match self {
+            Self::Center => (0.5, 0.5),
+            Self::Top => (0.5, 0.0),
+            Self::Bottom => (0.5, 1.0),
+            Self::Left => (0.0, 0.5),
+            Self::Right => (1.0, 0.5),
+            Self::TopLeft => (0.0, 0.0),
+            Self::TopRight => (1.0, 0.0),
+            Self::BottomLeft => (0.0, 1.0),
+            Self::BottomRight => (1.0, 1.0),
+            Self::Focal { x, y } => (f64::from(x.min(100)) / 100.0, f64::from(y.min(100)) / 100.0),
+        }
+    }
+}
+
+impl FromStr for Position {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "center" => Ok(Self::Center),
+            "top" => Ok(Self::Top),
+            "bottom" => Ok(Self::Bottom),
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            "top-left" => Ok(Self::TopLeft),
+            "top-right" => Ok(Self::TopRight),
+            "bottom-left" => Ok(Self::BottomLeft),
+            "bottom-right" => Ok(Self::BottomRight),
+            _ => {
+                let Some((xs, ys)) = trimmed.split_once(',') else {
+                    return Err(Error::InvalidParameter(format!(
+                        "invalid position `{s}`: expected center/top/bottom/left/right/top-left/top-right/bottom-left/bottom-right or `fx,fy`"
+                    )));
+                };
+                let fx: f32 = xs.trim().parse().map_err(|_| {
+                    Error::InvalidParameter(format!("invalid focal x `{xs}` in `{s}`"))
+                })?;
+                let fy: f32 = ys.trim().parse().map_err(|_| {
+                    Error::InvalidParameter(format!("invalid focal y `{ys}` in `{s}`"))
+                })?;
+                if !(0.0..=1.0).contains(&fx) || !(0.0..=1.0).contains(&fy) {
+                    return Err(Error::InvalidParameter(format!(
+                        "focal coordinates in `{s}` must be between 0.0 and 1.0"
+                    )));
+                }
+                Ok(Self::focal(fx, fy))
+            }
+        }
+    }
+}
+
+impl fmt::Display for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Center => f.write_str("center"),
+            Self::Top => f.write_str("top"),
+            Self::Bottom => f.write_str("bottom"),
+            Self::Left => f.write_str("left"),
+            Self::Right => f.write_str("right"),
+            Self::TopLeft => f.write_str("top-left"),
+            Self::TopRight => f.write_str("top-right"),
+            Self::BottomLeft => f.write_str("bottom-left"),
+            Self::BottomRight => f.write_str("bottom-right"),
+            Self::Focal { x, y } => {
+                write!(
+                    f,
+                    "{:.2},{:.2}",
+                    f64::from(x.min(100)) / 100.0,
+                    f64::from(y.min(100)) / 100.0
+                )
+            }
+        }
+    }
+}
+
+/// Flip direction(s).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Flip {
+    /// Mirror left-to-right (`h`).
+    Horizontal,
+    /// Mirror top-to-bottom (`v`).
+    Vertical,
+    /// Mirror both horizontally and vertically (`hv`).
+    Both,
+}
+
+impl Flip {
+    /// Canonical query string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "h",
+            Self::Vertical => "v",
+            Self::Both => "hv",
+        }
+    }
+}
+
+impl FromStr for Flip {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "h" | "horizontal" => Ok(Self::Horizontal),
+            "v" | "vertical" => Ok(Self::Vertical),
+            "hv" | "vh" | "both" => Ok(Self::Both),
+            other => Err(Error::InvalidParameter(format!(
+                "flip must be h, v, or hv, not `{other}`"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for Flip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Explicit pixel crop rectangle (`crop=w,h,x,y`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CropRect {
+    /// Crop width in pixels (`> 0`).
+    pub width: u32,
+    /// Crop height in pixels (`> 0`).
+    pub height: u32,
+    /// Left offset in pixels.
+    pub x: u32,
+    /// Top offset in pixels.
+    pub y: u32,
+}
+
+impl FromStr for CropRect {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let parts: Vec<&str> = s.split(',').collect();
+        if parts.len() != 4 {
+            return Err(Error::InvalidParameter(format!(
+                "crop must be `w,h,x,y`, not `{s}`"
+            )));
+        }
+        let parse_u32 = |v: &str| {
+            v.trim().parse::<u32>().map_err(|_| {
+                Error::InvalidParameter(format!("invalid crop integer `{v}` in `{s}`"))
+            })
+        };
+        let width = parse_u32(parts[0])?;
+        let height = parse_u32(parts[1])?;
+        let x = parse_u32(parts[2])?;
+        let y = parse_u32(parts[3])?;
+        if width == 0 || height == 0 {
+            return Err(Error::InvalidParameter(
+                "crop width and height must be greater than 0".to_owned(),
+            ));
+        }
+        Ok(Self {
+            width,
+            height,
+            x,
+            y,
+        })
+    }
+}
+
+impl fmt::Display for CropRect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{},{},{},{}", self.width, self.height, self.x, self.y)
+    }
+}
+
+/// A fluent, chainable raster image with Laravel PHP 13 parity, SIMD resizing, and rich filters.
+#[derive(Clone)]
+pub struct Image {
+    rgba: RgbaImage,
+    format: Format,
+    quality: u8,
+    driver: Arc<dyn ImageDriver>,
+}
+
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Image")
+            .field("width", &self.rgba.width())
+            .field("height", &self.rgba.height())
+            .field("format", &self.format)
+            .field("quality", &self.quality)
+            .field("driver", &self.driver)
+            .finish()
+    }
+}
+
+impl Image {
+    /// Creates a blank transparent RGBA image of `width` x `height` (defaults to PNG encoding).
+    #[must_use]
+    pub fn create(width: u32, height: u32) -> Self {
+        Self::create_with_color(width, height, Color::TRANSPARENT)
+    }
+
+    /// Creates a solid-color RGBA image of `width` x `height`.
+    #[must_use]
+    pub fn create_with_color(width: u32, height: u32, color: Color) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        Self {
+            rgba: RgbaImage::from_pixel(w, h, color.to_rgba()),
+            format: Format::Png,
+            quality: DEFAULT_QUALITY,
+            driver: Arc::new(PureRustDriver),
+        }
+    }
+
+    /// Creates an [`Image`] directly from an existing `image::RgbaImage`.
+    #[must_use]
+    pub fn from_rgba(rgba: RgbaImage, format: Format) -> Self {
+        Self {
+            rgba,
+            format,
+            quality: DEFAULT_QUALITY,
+            driver: Arc::new(PureRustDriver),
+        }
+    }
+
+    /// Decodes an image from raw bytes using the application's configured pixel limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TooLarge`], [`Error::UnsupportedFormat`], or [`Error::Decode`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        Self::from_bytes_with_limit(bytes, max_pixels())
+    }
+
+    /// Alias for [`Image::from_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TooLarge`], [`Error::UnsupportedFormat`], or [`Error::Decode`].
+    pub fn read(bytes: &[u8]) -> Result<Self, Error> {
+        Self::from_bytes(bytes)
+    }
+
+    /// Decodes an image from raw bytes enforcing an explicit `max_pixels` limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TooLarge`], [`Error::UnsupportedFormat`], or [`Error::Decode`].
+    pub fn from_bytes_with_limit(bytes: &[u8], limit: u64) -> Result<Self, Error> {
+        Self::from_bytes_with_driver(bytes, limit, Arc::new(PureRustDriver))
+    }
+
+    /// Decodes an image from raw bytes using a custom [`ImageDriver`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TooLarge`], [`Error::UnsupportedFormat`], or [`Error::Decode`].
+    pub fn from_bytes_with_driver(
+        bytes: &[u8],
+        limit: u64,
+        driver: Arc<dyn ImageDriver>,
+    ) -> Result<Self, Error> {
+        let decoded = driver.decode(bytes, limit)?;
+        Ok(Self {
+            rgba: decoded.rgba,
+            format: decoded.format,
+            quality: DEFAULT_QUALITY,
+            driver,
+        })
+    }
+
+    /// Decodes an image from a Base64 string or `data:image/...;base64,...` URI.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Decode`] if the Base64 or image payload is invalid.
+    pub fn from_base64(encoded: &str) -> Result<Self, Error> {
+        let trimmed = encoded.trim();
+        let payload = if let Some((_, b64)) = trimmed.split_once(";base64,") {
+            b64.trim()
+        } else {
+            trimmed
+        };
+        let bytes = BASE64_STANDARD
+            .decode(payload)
+            .map_err(|e| Error::Decode(format!("invalid base64: {e}")))?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Reads and decodes an image from a local filesystem path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] or decode errors.
+    pub fn from_path(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let bytes = std::fs::read(path.as_ref()).map_err(|e| Error::Io(e.to_string()))?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Reads and decodes an image from a Laravel storage disk (defaults to the app's default disk).
+    ///
+    /// # Errors
+    ///
+    /// Returns storage or decode errors.
+    pub async fn from_storage(path: &str, disk: Option<&str>) -> laravel::Result<Self> {
+        let disk_handle = crate::route::resolve_disk(disk)?;
+        let bytes = disk_handle.get(path).await?;
+        Ok(Self::from_bytes(&bytes)?)
+    }
+
+    /// Replaces the encoding driver used by this image (similar to Laravel's `->using('vips')`).
+    #[must_use]
+    pub fn with_driver(mut self, driver: Arc<dyn ImageDriver>) -> Self {
+        self.driver = driver;
+        self
+    }
+
+    /// Width in pixels.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.rgba.width()
+    }
+
+    /// Height in pixels.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.rgba.height()
+    }
+
+    /// `(width, height)` in pixels.
+    #[must_use]
+    pub fn dimensions(&self) -> (u32, u32) {
+        self.rgba.dimensions()
+    }
+
+    /// Current output format (initialized from the decoded source format).
+    #[must_use]
+    pub const fn format(&self) -> Format {
+        self.format
+    }
+
+    /// Current output MIME type (e.g., `image/webp`).
+    #[must_use]
+    pub const fn mime_type(&self) -> &'static str {
+        self.format.mime_type()
+    }
+
+    /// Current output file extension without leading dot (e.g., `webp`).
+    #[must_use]
+    pub const fn extension(&self) -> &'static str {
+        self.format.extension()
+    }
+
+    /// Returns the image's dominant (average) color.
+    #[must_use]
+    pub fn dominant_color(&self) -> Color {
+        dominant_color(&self.rgba)
+    }
+
+    /// Borrows the underlying RGBA pixel buffer.
+    #[must_use]
+    pub const fn rgba(&self) -> &RgbaImage {
+        &self.rgba
+    }
+
+    // -------------------------------------------------------------------------
+    // Geometry operations (SIMD Lanczos3 via fast_image_resize)
+    // -------------------------------------------------------------------------
+
+    /// Resizes the image to exact dimensions (may change aspect ratio).
+    #[must_use]
+    pub fn resize(mut self, width: u32, height: u32) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        if (w, h) != self.dimensions() {
+            self.rgba = resize_rgba(&self.rgba, w, h);
+        }
+        self
+    }
+
+    /// Proportionally scales the image to fit inside `width` and/or `height` (may upscale).
+    #[must_use]
+    pub fn scale(self, width: Option<u32>, height: Option<u32>) -> Self {
+        let (target_w, target_h) = scaled_size(self.width(), self.height(), width, height, true);
+        self.resize(target_w, target_h)
+    }
+
+    /// Proportionally scales the image down to fit inside `width` and/or `height` (never upscales).
+    #[must_use]
+    pub fn scale_down(self, width: Option<u32>, height: Option<u32>) -> Self {
+        let (target_w, target_h) = scaled_size(self.width(), self.height(), width, height, false);
+        self.resize(target_w, target_h)
+    }
+
+    /// Resizes and crops to fill `width` x `height` completely, centered.
+    #[must_use]
+    pub fn cover(self, width: u32, height: u32) -> Self {
+        self.cover_at(width, height, Position::Center)
+    }
+
+    /// Resizes and crops to fill `width` x `height` completely, anchored at `position` or focal point.
+    #[must_use]
+    pub fn cover_at(mut self, width: u32, height: u32, position: Position) -> Self {
+        let dst_w = width.max(1);
+        let dst_h = height.max(1);
+        let (src_w, src_h) = self.dimensions();
+
+        let scale_x = f64::from(dst_w) / f64::from(src_w);
+        let scale_y = f64::from(dst_h) / f64::from(src_h);
+        let scale = scale_x.max(scale_y);
+
+        let scaled_w = ((f64::from(src_w) * scale).round() as u32).max(dst_w);
+        let scaled_h = ((f64::from(src_h) * scale).round() as u32).max(dst_h);
+
+        let resized = if (scaled_w, scaled_h) == (src_w, src_h) {
+            self.rgba
+        } else {
+            resize_rgba(&self.rgba, scaled_w, scaled_h)
+        };
+
+        let (fx, fy) = position.ratios();
+        let x = ((f64::from(scaled_w - dst_w) * fx).round() as u32).min(scaled_w - dst_w);
+        let y = ((f64::from(scaled_h - dst_h) * fy).round() as u32).min(scaled_h - dst_h);
+
+        self.rgba = crop_rgba(&resized, dst_w, dst_h, x, y);
+        self
+    }
+
+    /// Resizes proportionally to fit within `width` x `height`, padding empty space with `background`.
+    #[must_use]
+    pub fn contain(self, width: u32, height: u32, background: Background) -> Self {
+        self.contain_at(width, height, Position::Center, background)
+    }
+
+    /// Like [`Image::contain`], placing the fitted image according to `position`.
+    #[must_use]
+    pub fn contain_at(
+        mut self,
+        width: u32,
+        height: u32,
+        position: Position,
+        background: Background,
+    ) -> Self {
+        let dst_w = width.max(1);
+        let dst_h = height.max(1);
+        let bg = background.resolve(&self.rgba);
+        let (fit_w, fit_h) =
+            scaled_size(self.width(), self.height(), Some(dst_w), Some(dst_h), true);
+        let resized = if (fit_w, fit_h) == self.dimensions() {
+            self.rgba
+        } else {
+            resize_rgba(&self.rgba, fit_w, fit_h)
+        };
+
+        let mut canvas = RgbaImage::from_pixel(dst_w, dst_h, bg.to_rgba());
+        let (fx, fy) = position.ratios();
+        let ox = ((f64::from(dst_w - fit_w) * fx).round() as u32).min(dst_w - fit_w);
+        let oy = ((f64::from(dst_h - fit_h) * fy).round() as u32).min(dst_h - fit_h);
+
+        blit_alpha(&mut canvas, &resized, i64::from(ox), i64::from(oy), 100);
+        self.rgba = canvas;
+        self
+    }
+
+    /// Crops a rectangle of `width` x `height` starting at `(x, y)` (clamped to image bounds).
+    #[must_use]
+    pub fn crop(mut self, width: u32, height: u32, x: u32, y: u32) -> Self {
+        let (src_w, src_h) = self.dimensions();
+        let cx = x.min(src_w.saturating_sub(1));
+        let cy = y.min(src_h.saturating_sub(1));
+        let cw = width.max(1).min(src_w - cx);
+        let ch = height.max(1).min(src_h - cy);
+        self.rgba = crop_rgba(&self.rgba, cw, ch, cx, cy);
+        self
+    }
+
+    // -------------------------------------------------------------------------
+    // Orientation, rotation, flipping, adjustments & filters
+    // -------------------------------------------------------------------------
+
+    /// Ensures EXIF orientation has been applied (already applied automatically on decode).
+    #[must_use]
+    pub const fn orient(self) -> Self {
+        self
+    }
+
+    /// Rotates clockwise by `degrees`, filling newly exposed corners with `background`.
+    #[must_use]
+    pub fn rotate(mut self, degrees: i16, background: Background) -> Self {
+        let deg = degrees.rem_euclid(360);
+        match deg {
+            0 => self,
+            90 => {
+                self.rgba = image::imageops::rotate90(&self.rgba);
+                self
+            }
+            180 => {
+                self.rgba = image::imageops::rotate180(&self.rgba);
+                self
+            }
+            270 => {
+                self.rgba = image::imageops::rotate270(&self.rgba);
+                self
+            }
+            _ => {
+                let bg = background.resolve(&self.rgba);
+                self.rgba = rotate_arbitrary(&self.rgba, f64::from(deg), bg);
+                self
+            }
+        }
+    }
+
+    /// Mirrors the image horizontally.
+    #[must_use]
+    pub fn flip_horizontal(mut self) -> Self {
+        image::imageops::flip_horizontal_in_place(&mut self.rgba);
+        self
+    }
+
+    /// Mirrors the image vertically.
+    #[must_use]
+    pub fn flip_vertical(mut self) -> Self {
+        image::imageops::flip_vertical_in_place(&mut self.rgba);
+        self
+    }
+
+    /// Mirrors according to [`Flip`].
+    #[must_use]
+    pub fn flip(self, direction: Flip) -> Self {
+        match direction {
+            Flip::Horizontal => self.flip_horizontal(),
+            Flip::Vertical => self.flip_vertical(),
+            Flip::Both => self.flip_horizontal().flip_vertical(),
+        }
+    }
+
+    /// Sharpens the image (`0..=100`).
+    #[must_use]
+    pub fn sharpen(mut self, amount: u8) -> Self {
+        filters::sharpen(&mut self.rgba, amount);
+        self
+    }
+
+    /// Adjusts contrast (`-100..=100`).
+    #[must_use]
+    pub fn contrast(mut self, amount: i8) -> Self {
+        filters::contrast(&mut self.rgba, amount);
+        self
+    }
+
+    /// Adjusts brightness (`-100..=100`).
+    #[must_use]
+    pub fn brightness(mut self, amount: i8) -> Self {
+        filters::brightness(&mut self.rgba, amount);
+        self
+    }
+
+    /// Applies gamma correction (`0.1..=10.0`).
+    #[must_use]
+    pub fn gamma(mut self, value: f32) -> Self {
+        filters::gamma(&mut self.rgba, value);
+        self
+    }
+
+    /// Adjusts saturation (`-100..=100`).
+    #[must_use]
+    pub fn saturation(mut self, amount: i8) -> Self {
+        filters::saturation(&mut self.rgba, amount);
+        self
+    }
+
+    /// Applies Gaussian blur (`0..=100`).
+    #[must_use]
+    pub fn blur(mut self, amount: u8) -> Self {
+        filters::blur(&mut self.rgba, amount);
+        self
+    }
+
+    /// Converts to grayscale.
+    #[must_use]
+    pub fn grayscale(mut self) -> Self {
+        filters::grayscale(&mut self.rgba);
+        self
+    }
+
+    /// Alias for [`Image::grayscale`].
+    #[must_use]
+    pub fn greyscale(self) -> Self {
+        self.grayscale()
+    }
+
+    /// Applies sepia tone.
+    #[must_use]
+    pub fn sepia(mut self) -> Self {
+        filters::sepia(&mut self.rgba);
+        self
+    }
+
+    /// Inverts RGB colors.
+    #[must_use]
+    pub fn invert(mut self) -> Self {
+        filters::invert(&mut self.rgba);
+        self
+    }
+
+    /// Pixelates the image with block size `1..=100`.
+    #[must_use]
+    pub fn pixelate(mut self, size: u8) -> Self {
+        filters::pixelate(&mut self.rgba, size);
+        self
+    }
+
+    /// Shifts RGB channels by `-100..=100` each.
+    #[must_use]
+    pub fn colorize(mut self, red: i8, green: i8, blue: i8) -> Self {
+        filters::colorize(&mut self.rgba, red, green, blue);
+        self
+    }
+
+    /// Applies a named [`Filter`] preset (`Warm`, `Cool`, `Vivid`, `Vintage`, `Noir`, etc.).
+    #[must_use]
+    pub fn filter(mut self, filter: Filter) -> Self {
+        filters::apply_filter(&mut self.rgba, filter);
+        self
+    }
+
+    /// Overlays another image (e.g., watermark/logo) at `position` with `(x_offset, y_offset)` and
+    /// `opacity` (`0..=100`).
+    #[must_use]
+    pub fn place(
+        mut self,
+        overlay: &Self,
+        position: Position,
+        x_offset: i32,
+        y_offset: i32,
+        opacity: u8,
+    ) -> Self {
+        let (bw, bh) = self.dimensions();
+        let (ow, oh) = overlay.dimensions();
+        let (fx, fy) = position.ratios();
+        let base_x = ((f64::from(bw) - f64::from(ow)) * fx).round() as i64;
+        let base_y = ((f64::from(bh) - f64::from(oh)) * fy).round() as i64;
+        let (dx, dy) = match position {
+            Position::Right | Position::TopRight | Position::BottomRight => {
+                (-i64::from(x_offset), i64::from(y_offset))
+            }
+            _ => (i64::from(x_offset), i64::from(y_offset)),
+        };
+        let dy = match position {
+            Position::Bottom | Position::BottomLeft | Position::BottomRight => -i64::from(y_offset),
+            _ => dy,
+        };
+        blit_alpha(
+            &mut self.rgba,
+            &overlay.rgba,
+            base_x + dx,
+            base_y + dy,
+            opacity.min(100),
+        );
+        self
+    }
+
+    /// Conditionally applies `f` when `condition` is true (Laravel `Conditionable::when`).
+    #[must_use]
+    pub fn when<F>(self, condition: bool, f: F) -> Self
+    where
+        F: FnOnce(Self) -> Self,
+    {
+        if condition { f(self) } else { self }
+    }
+
+    /// Conditionally applies `f` when `condition` is false (Laravel `Conditionable::unless`).
+    #[must_use]
+    pub fn unless<F>(self, condition: bool, f: F) -> Self
+    where
+        F: FnOnce(Self) -> Self,
+    {
+        if condition { self } else { f(self) }
+    }
+
+    /// Runs a custom [`Transformation`] on the pixel buffer.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`Error`] returned by the transformation.
+    pub fn transform(mut self, transformation: &dyn Transformation) -> Result<Self, Error> {
+        transformation.apply(&mut self.rgba)?;
+        Ok(self)
+    }
+
+    // -------------------------------------------------------------------------
+    // Encoding & outputs (Laravel PHP 13 parity)
+    // -------------------------------------------------------------------------
+
+    /// Sets the target output format to WebP.
+    #[must_use]
+    pub const fn to_webp(mut self) -> Self {
+        self.format = Format::Webp;
+        self
+    }
+
+    /// Sets the target output format to JPEG.
+    #[must_use]
+    pub const fn to_jpg(mut self) -> Self {
+        self.format = Format::Jpeg;
+        self
+    }
+
+    /// Alias for [`Image::to_jpg`].
+    #[must_use]
+    pub const fn to_jpeg(self) -> Self {
+        self.to_jpg()
+    }
+
+    /// Sets the target output format to PNG.
+    #[must_use]
+    pub const fn to_png(mut self) -> Self {
+        self.format = Format::Png;
+        self
+    }
+
+    /// Sets the target output format to GIF.
+    #[must_use]
+    pub const fn to_gif(mut self) -> Self {
+        self.format = Format::Gif;
+        self
+    }
+
+    /// Sets the target output format to AVIF.
+    #[must_use]
+    pub const fn to_avif(mut self) -> Self {
+        self.format = Format::Avif;
+        self
+    }
+
+    /// Sets the target output format to BMP.
+    #[must_use]
+    pub const fn to_bmp(mut self) -> Self {
+        self.format = Format::Bmp;
+        self
+    }
+
+    /// Sets the target output quality (`1..=100`, clamped).
+    #[must_use]
+    pub fn quality(mut self, quality: u8) -> Self {
+        self.quality = quality.clamp(1, 100);
+        self
+    }
+
+    /// Shortcut to select output `format` and `quality` (Laravel `optimize`).
+    #[must_use]
+    pub fn optimize(mut self, format: Format, quality: u8) -> Self {
+        self.format = format;
+        self.quality = quality.clamp(1, 100);
+        self
+    }
+
+    /// Encodes the image using an explicit `format` and `quality`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encode`] if encoding fails.
+    pub fn encode(&self, format: Format, quality: u8) -> Result<Vec<u8>, Error> {
+        self.driver.encode(&self.rgba, format, quality)
+    }
+
+    /// Encodes the image using its currently selected format and quality.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encode`] if encoding fails.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
+        self.encode(self.format, self.quality)
+    }
+
+    /// Encodes the image as a Base64 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encode`] if encoding fails.
+    pub fn to_base64(&self) -> Result<String, Error> {
+        Ok(BASE64_STANDARD.encode(self.to_bytes()?))
+    }
+
+    /// Encodes the image as a `data:<mime>;base64,...` URI.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encode`] if encoding fails.
+    pub fn to_data_uri(&self) -> Result<String, Error> {
+        Ok(format!(
+            "data:{};base64,{}",
+            self.format.mime_type(),
+            self.to_base64()?
+        ))
+    }
+
+    /// Encodes the image into an Axum/Laravel [`ImageResponse`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encode`] if encoding fails.
+    pub fn into_response(&self) -> Result<ImageResponse, Error> {
+        Ok(ImageResponse::new(self.to_bytes()?, self.format))
+    }
+
+    /// Writes the encoded image to a local filesystem path (infers format from path extension when recognized).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encode`] or [`Error::Io`].
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        let path_ref = path.as_ref();
+        let format = path_ref
+            .to_str()
+            .and_then(Format::from_path)
+            .unwrap_or(self.format);
+        let bytes = self.encode(format, self.quality)?;
+        std::fs::write(path_ref, bytes).map_err(|e| Error::Io(e.to_string()))
+    }
+
+    /// Stores the encoded image on a Laravel storage disk with a content-hashed filename, returning its path.
+    ///
+    /// # Errors
+    ///
+    /// Returns encoding or storage errors.
+    pub async fn store(&self, directory: &str, disk: Option<&str>) -> laravel::Result<String> {
+        let bytes = self.to_bytes()?;
+        let hash = hex_prefix(&Sha256::digest(&bytes)[..16]);
+        let name = format!("{hash}.{}", self.format.extension());
+        let full_path = join_storage_path(directory, &name);
+        let handle = crate::route::resolve_disk(disk)?;
+        handle.put(&full_path, Bytes::from(bytes)).await?;
+        Ok(full_path)
+    }
+
+    /// Stores the encoded image on a Laravel storage disk under an explicit filename, returning its path.
+    ///
+    /// # Errors
+    ///
+    /// Returns encoding or storage errors.
+    pub async fn store_as(
+        &self,
+        directory: &str,
+        name: &str,
+        disk: Option<&str>,
+    ) -> laravel::Result<String> {
+        let format = Format::from_path(name).unwrap_or(self.format);
+        let bytes = self.encode(format, self.quality)?;
+        let full_path = join_storage_path(directory, name);
+        let handle = crate::route::resolve_disk(disk)?;
+        handle.put(&full_path, Bytes::from(bytes)).await?;
+        Ok(full_path)
+    }
+
+    /// Stores the encoded image on a Laravel storage disk (defaults to `"public"` when `disk` is `None`).
+    ///
+    /// # Errors
+    ///
+    /// Returns encoding or storage errors.
+    pub async fn store_publicly(
+        &self,
+        directory: &str,
+        disk: Option<&str>,
+    ) -> laravel::Result<String> {
+        let bytes = self.to_bytes()?;
+        let hash = hex_prefix(&Sha256::digest(&bytes)[..16]);
+        let name = format!("{hash}.{}", self.format.extension());
+        let full_path = join_storage_path(directory, &name);
+        let handle = storage::disk(disk.unwrap_or("public"))?;
+        handle.put(&full_path, Bytes::from(bytes)).await?;
+        Ok(full_path)
+    }
+
+    /// Stores the encoded image under an explicit filename on a public disk (defaults to `"public"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns encoding or storage errors.
+    pub async fn store_publicly_as(
+        &self,
+        directory: &str,
+        name: &str,
+        disk: Option<&str>,
+    ) -> laravel::Result<String> {
+        let format = Format::from_path(name).unwrap_or(self.format);
+        let bytes = self.encode(format, self.quality)?;
+        let full_path = join_storage_path(directory, name);
+        let handle = storage::disk(disk.unwrap_or("public"))?;
+        handle.put(&full_path, Bytes::from(bytes)).await?;
+        Ok(full_path)
+    }
+}
+
+/// Computes target `(width, height)` preserving aspect ratio.
+pub(crate) fn scaled_size(
+    src_w: u32,
+    src_h: u32,
+    max_w: Option<u32>,
+    max_h: Option<u32>,
+    allow_upscale: bool,
+) -> (u32, u32) {
+    let ratio = match (max_w, max_h) {
+        (Some(w), Some(h)) => {
+            (f64::from(w) / f64::from(src_w)).min(f64::from(h) / f64::from(src_h))
+        }
+        (Some(w), None) => f64::from(w) / f64::from(src_w),
+        (None, Some(h)) => f64::from(h) / f64::from(src_h),
+        (None, None) => return (src_w, src_h),
+    };
+    let ratio = if allow_upscale { ratio } else { ratio.min(1.0) };
+    let dst_w = ((f64::from(src_w) * ratio).round() as u32).max(1);
+    let dst_h = ((f64::from(src_h) * ratio).round() as u32).max(1);
+    (dst_w, dst_h)
+}
+
+pub(crate) fn resize_rgba(src: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
+    let (src_w, src_h) = src.dimensions();
+    let src_view = FirImageRef::new(src_w, src_h, src.as_raw(), PixelType::U8x4)
+        .expect("valid RGBA source buffer");
+    let mut dst_view = FirImage::new(dst_w, dst_h, PixelType::U8x4);
+    let mut resizer = Resizer::new();
+    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+    resizer
+        .resize(&src_view, &mut dst_view, &opts)
+        .expect("matching RGBA pixel types");
+    RgbaImage::from_raw(dst_w, dst_h, dst_view.into_vec()).expect("valid destination dimensions")
+}
+
+fn crop_rgba(src: &RgbaImage, width: u32, height: u32, x: u32, y: u32) -> RgbaImage {
+    let mut out = RgbaImage::new(width, height);
+    for dy in 0..height {
+        for dx in 0..width {
+            out.put_pixel(dx, dy, *src.get_pixel(x + dx, y + dy));
+        }
+    }
+    out
+}
+
+fn blit_alpha(base: &mut RgbaImage, overlay: &RgbaImage, ox: i64, oy: i64, opacity: u8) {
+    let (bw, bh) = base.dimensions();
+    let (ow, oh) = overlay.dimensions();
+    let op = f32::from(opacity) / 100.0;
+    if op <= 0.0 {
+        return;
+    }
+
+    for y in 0..oh {
+        let dy = oy + i64::from(y);
+        if dy < 0 || dy >= i64::from(bh) {
+            continue;
+        }
+        for x in 0..ow {
+            let dx = ox + i64::from(x);
+            if dx < 0 || dx >= i64::from(bw) {
+                continue;
+            }
+            let Rgba([sr, sg, sb, sa]) = *overlay.get_pixel(x, y);
+            let alpha = (f32::from(sa) / 255.0) * op;
+            if alpha <= 0.0 {
+                continue;
+            }
+            let dst = base.get_pixel_mut(dx as u32, dy as u32);
+            let Rgba([dr, dg, db, da]) = *dst;
+            let dst_a = f32::from(da) / 255.0;
+            let out_a = alpha + dst_a * (1.0 - alpha);
+            if out_a <= 0.0 {
+                *dst = Rgba([0, 0, 0, 0]);
+                continue;
+            }
+            let blend = |s: u8, d: u8| -> u8 {
+                ((f32::from(s) * alpha + f32::from(d) * dst_a * (1.0 - alpha)) / out_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            *dst = Rgba([
+                blend(sr, dr),
+                blend(sg, dg),
+                blend(sb, db),
+                (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+            ]);
+        }
+    }
+}
+
+fn rotate_arbitrary(src: &RgbaImage, degrees: f64, bg: Color) -> RgbaImage {
+    let (sw, sh) = src.dimensions();
+    let rad = degrees.to_radians();
+    let cos = rad.cos();
+    let sin = rad.sin();
+
+    let new_w = ((f64::from(sw) * cos.abs() + f64::from(sh) * sin.abs()).ceil() as u32).max(1);
+    let new_h = ((f64::from(sw) * sin.abs() + f64::from(sh) * cos.abs()).ceil() as u32).max(1);
+
+    let scx = (f64::from(sw) - 1.0) / 2.0;
+    let scy = (f64::from(sh) - 1.0) / 2.0;
+    let dcx = (f64::from(new_w) - 1.0) / 2.0;
+    let dcy = (f64::from(new_h) - 1.0) / 2.0;
+
+    let bg_px = bg.to_rgba();
+    let mut out = RgbaImage::from_pixel(new_w, new_h, bg_px);
+
+    for dy in 0..new_h {
+        let ry = f64::from(dy) - dcy;
+        for dx in 0..new_w {
+            let rx = f64::from(dx) - dcx;
+            // Inverse rotation (clockwise screen coords)
+            let sx = rx * cos + ry * sin + scx;
+            let sy = -rx * sin + ry * cos + scy;
+            if sx >= 0.0 && sy >= 0.0 && sx <= f64::from(sw - 1) && sy <= f64::from(sh - 1) {
+                out.put_pixel(dx, dy, sample_bilinear(src, sx, sy));
+            }
+        }
+    }
+    out
+}
+
+fn sample_bilinear(src: &RgbaImage, x: f64, y: f64) -> Rgba<u8> {
+    let (w, h) = src.dimensions();
+    let x0 = (x.floor() as u32).min(w - 1);
+    let y0 = (y.floor() as u32).min(h - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = x - f64::from(x0);
+    let ty = y - f64::from(y0);
+
+    let p00 = src.get_pixel(x0, y0).0;
+    let p10 = src.get_pixel(x1, y0).0;
+    let p01 = src.get_pixel(x0, y1).0;
+    let p11 = src.get_pixel(x1, y1).0;
+
+    let mut px = [0u8; 4];
+    for c in 0..4 {
+        let top = f64::from(p00[c]) * (1.0 - tx) + f64::from(p10[c]) * tx;
+        let bot = f64::from(p01[c]) * (1.0 - tx) + f64::from(p11[c]) * tx;
+        px[c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+    }
+    Rgba(px)
+}
+
+fn join_storage_path(dir: &str, name: &str) -> String {
+    let dir = dir.trim_matches('/');
+    let name = name.trim_start_matches('/');
+    if dir.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+pub(crate) fn hex_prefix(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}

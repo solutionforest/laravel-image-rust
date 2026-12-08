@@ -1,0 +1,822 @@
+//! Canonical URL transform specification, strict query parser, and HMAC-SHA256 signing.
+//!
+//! The canonical parameter order and signature format are shared identically with
+//! `solutionforest/laravel-image-go` (see `contracts/golden-vectors.json`).
+
+use std::collections::HashSet;
+use std::fmt::{self, Write as _};
+use std::str::FromStr;
+
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+
+use crate::color::Background;
+use crate::filters::Filter;
+use crate::format::{Format, OutputFormat};
+use crate::image::{CropRect, Flip, Image, Position, hex_prefix, scaled_size};
+use crate::{Error, ImageConfig};
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// How a dynamic [`Transform`] fits an image into its requested width and height (`fit=...`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Fit {
+    /// `resize`: exact width and height (stretches if aspect ratio differs).
+    Resize,
+    /// `scale`: inside width/height preserving aspect ratio (may upscale).
+    Scale,
+    /// `scale-down` (default): inside width/height preserving aspect ratio (never upscales).
+    #[default]
+    ScaleDown,
+    /// `cover`: fills width and height, cropping overflow around `pos`.
+    Cover,
+    /// `contain`: fits inside width and height, padding empty space with `bg`.
+    Contain,
+}
+
+impl Fit {
+    /// Canonical lowercase value for the `fit` URL parameter.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Resize => "resize",
+            Self::Scale => "scale",
+            Self::ScaleDown => "scale-down",
+            Self::Cover => "cover",
+            Self::Contain => "contain",
+        }
+    }
+}
+
+impl FromStr for Fit {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "resize" => Ok(Self::Resize),
+            "scale" => Ok(Self::Scale),
+            "scale-down" => Ok(Self::ScaleDown),
+            "cover" => Ok(Self::Cover),
+            "contain" => Ok(Self::Contain),
+            other => Err(Error::InvalidParameter(format!(
+                "fit must be resize, scale, scale-down, cover, or contain, not `{other}`"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for Fit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Complete specification of an on-the-fly dynamic image transformation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Transform {
+    width: Option<u32>,
+    height: Option<u32>,
+    dpr: Option<u8>,
+    fit: Fit,
+    position: Position,
+    crop: Option<CropRect>,
+    background: Option<Background>,
+    rotate: Option<u16>,
+    flip: Option<Flip>,
+    sharpen: Option<u8>,
+    contrast: Option<i8>,
+    brightness: Option<i8>,
+    gamma_hundredths: Option<u16>,
+    saturation: Option<i8>,
+    blur: Option<u8>,
+    pixelate: Option<u8>,
+    filters: Vec<Filter>,
+    format: Option<OutputFormat>,
+    quality: Option<u8>,
+}
+
+impl Transform {
+    /// Creates an empty (identity) transform.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets width in CSS pixels (`w`).
+    #[must_use]
+    pub const fn width(mut self, width: u32) -> Self {
+        self.width = if width > 0 { Some(width) } else { None };
+        self
+    }
+
+    /// Sets height in CSS pixels (`h`).
+    #[must_use]
+    pub const fn height(mut self, height: u32) -> Self {
+        self.height = if height > 0 { Some(height) } else { None };
+        self
+    }
+
+    /// Sets device pixel ratio `1..=4` (`dpr`).
+    #[must_use]
+    pub const fn dpr(mut self, dpr: u8) -> Self {
+        self.dpr = if dpr > 1 { Some(dpr) } else { None };
+        self
+    }
+
+    /// Sets fit mode (`fit`).
+    #[must_use]
+    pub const fn fit(mut self, fit: Fit) -> Self {
+        self.fit = fit;
+        self
+    }
+
+    /// Sets crop/contain anchor or focal point (`pos`).
+    #[must_use]
+    pub const fn position(mut self, position: Position) -> Self {
+        self.position = position;
+        self
+    }
+
+    /// Sets explicit pre-resize crop rectangle (`crop=w,h,x,y`).
+    #[must_use]
+    pub const fn crop(mut self, width: u32, height: u32, x: u32, y: u32) -> Self {
+        self.crop = Some(CropRect {
+            width,
+            height,
+            x,
+            y,
+        });
+        self
+    }
+
+    /// Sets background fill color or `Background::Dominant` (`bg`).
+    #[must_use]
+    pub const fn background(mut self, background: Background) -> Self {
+        self.background = Some(background);
+        self
+    }
+
+    /// Sets clockwise rotation in degrees (`rot`).
+    #[must_use]
+    pub const fn rotate(mut self, degrees: i16) -> Self {
+        let norm = degrees.rem_euclid(360) as u16;
+        self.rotate = if norm == 0 { None } else { Some(norm) };
+        self
+    }
+
+    /// Sets flip direction (`flip`).
+    #[must_use]
+    pub const fn flip(mut self, flip: Flip) -> Self {
+        self.flip = Some(flip);
+        self
+    }
+
+    /// Sets sharpen strength `1..=100` (`sharpen`).
+    #[must_use]
+    pub const fn sharpen(mut self, amount: u8) -> Self {
+        self.sharpen = if amount > 0 { Some(amount) } else { None };
+        self
+    }
+
+    /// Sets contrast `-100..=100` (`contrast`).
+    #[must_use]
+    pub const fn contrast(mut self, amount: i8) -> Self {
+        self.contrast = if amount != 0 { Some(amount) } else { None };
+        self
+    }
+
+    /// Sets brightness `-100..=100` (`brightness`).
+    #[must_use]
+    pub const fn brightness(mut self, amount: i8) -> Self {
+        self.brightness = if amount != 0 { Some(amount) } else { None };
+        self
+    }
+
+    /// Sets gamma `0.10..=10.00` (`gamma`).
+    #[must_use]
+    pub fn gamma(mut self, value: f32) -> Self {
+        let h = (value * 100.0).round() as u16;
+        self.gamma_hundredths = if h == 100 || h == 0 { None } else { Some(h) };
+        self
+    }
+
+    /// Sets saturation `-100..=100` (`saturation`).
+    #[must_use]
+    pub const fn saturation(mut self, amount: i8) -> Self {
+        self.saturation = if amount != 0 { Some(amount) } else { None };
+        self
+    }
+
+    /// Sets Gaussian blur `1..=100` (`blur`).
+    #[must_use]
+    pub const fn blur(mut self, amount: u8) -> Self {
+        self.blur = if amount > 0 { Some(amount) } else { None };
+        self
+    }
+
+    /// Sets pixelation block size `1..=100` (`pixelate`).
+    #[must_use]
+    pub const fn pixelate(mut self, size: u8) -> Self {
+        self.pixelate = if size > 0 { Some(size) } else { None };
+        self
+    }
+
+    /// Appends a named [`Filter`] preset (`filter`).
+    #[must_use]
+    pub fn filter(mut self, filter: Filter) -> Self {
+        if !self.filters.contains(&filter) {
+            self.filters.push(filter);
+        }
+        self
+    }
+
+    /// Sets the requested output format (`fm`).
+    #[must_use]
+    pub fn format(mut self, format: impl Into<OutputFormat>) -> Self {
+        self.format = Some(format.into());
+        self
+    }
+
+    /// Sets automatic format negotiation (`fm=auto`).
+    #[must_use]
+    pub const fn auto_format(mut self) -> Self {
+        self.format = Some(OutputFormat::Auto);
+        self
+    }
+
+    /// Sets output encoding quality `1..=100` (`q`).
+    #[must_use]
+    pub const fn quality(mut self, quality: u8) -> Self {
+        self.quality = Some(quality);
+        self
+    }
+
+    /// Configured output format preference, if any.
+    #[must_use]
+    pub const fn output_format(&self) -> Option<OutputFormat> {
+        self.format
+    }
+
+    /// Configured quality preference, if any.
+    #[must_use]
+    pub const fn output_quality(&self) -> Option<u8> {
+        self.quality
+    }
+
+    /// Serializes the transform in canonical parameter order, omitting default values.
+    #[must_use]
+    pub fn query(&self) -> String {
+        let mut out = String::new();
+        let mut push = |key: &str, val: &dyn fmt::Display| {
+            if !out.is_empty() {
+                out.push('&');
+            }
+            let _ = write!(out, "{key}={val}");
+        };
+
+        if let Some(w) = self.width {
+            push("w", &w);
+        }
+        if let Some(h) = self.height {
+            push("h", &h);
+        }
+        if let Some(dpr) = self.dpr
+            && dpr > 1
+        {
+            push("dpr", &dpr);
+        }
+        if self.fit != Fit::ScaleDown {
+            push("fit", &self.fit);
+        }
+        if self.position != Position::Center {
+            push("pos", &self.position);
+        }
+        if let Some(crop) = self.crop {
+            push("crop", &crop);
+        }
+        if let Some(bg) = self.background {
+            push("bg", &bg);
+        }
+        if let Some(rot) = self.rotate
+            && rot != 0
+        {
+            push("rot", &rot);
+        }
+        if let Some(flip) = self.flip {
+            push("flip", &flip);
+        }
+        if let Some(sharpen) = self.sharpen {
+            push("sharpen", &sharpen);
+        }
+        if let Some(contrast) = self.contrast {
+            push("contrast", &contrast);
+        }
+        if let Some(brightness) = self.brightness {
+            push("brightness", &brightness);
+        }
+        if let Some(gamma) = self.gamma_hundredths {
+            push("gamma", &format_hundredths(gamma));
+        }
+        if let Some(saturation) = self.saturation {
+            push("saturation", &saturation);
+        }
+        if let Some(blur) = self.blur {
+            push("blur", &blur);
+        }
+        if let Some(pixelate) = self.pixelate {
+            push("pixelate", &pixelate);
+        }
+        if !self.filters.is_empty() {
+            let joined = self
+                .filters
+                .iter()
+                .copied()
+                .map(Filter::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+            push("filter", &joined);
+        }
+        if let Some(fm) = self.format {
+            push("fm", &fm);
+        }
+        if let Some(q) = self.quality {
+            push("q", &q);
+        }
+
+        out
+    }
+
+    /// Parses a URL query string into `(Transform, Option<signature>)`.
+    ///
+    /// Parameters may appear in any order. Unknown, duplicate, or out-of-range parameters return
+    /// [`Error::InvalidParameter`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidParameter`] on malformed, duplicate, unknown, or out-of-range keys.
+    #[allow(clippy::too_many_lines)]
+    pub fn parse(query: &str) -> Result<(Self, Option<String>), Error> {
+        let mut transform = Self::new();
+        let mut signature: Option<String> = None;
+        let mut seen = HashSet::new();
+
+        if query.is_empty() {
+            return Ok((transform, None));
+        }
+
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let Some((raw_key, raw_val)) = pair.split_once('=') else {
+                return Err(Error::InvalidParameter(format!(
+                    "parameter `{pair}` is missing `=value`"
+                )));
+            };
+            let key = raw_key.trim();
+            let val = percent_decode(raw_val)?;
+            if !seen.insert(key.to_owned()) {
+                return Err(Error::InvalidParameter(format!(
+                    "duplicate parameter `{key}`"
+                )));
+            }
+
+            match key {
+                "w" => {
+                    let w: u32 = parse_num(key, &val)?;
+                    if w == 0 {
+                        return Err(Error::InvalidParameter(
+                            "w must be greater than 0".to_owned(),
+                        ));
+                    }
+                    transform.width = Some(w);
+                }
+                "h" => {
+                    let h: u32 = parse_num(key, &val)?;
+                    if h == 0 {
+                        return Err(Error::InvalidParameter(
+                            "h must be greater than 0".to_owned(),
+                        ));
+                    }
+                    transform.height = Some(h);
+                }
+                "dpr" => {
+                    let dpr: u8 = parse_num(key, &val)?;
+                    if !(1..=4).contains(&dpr) {
+                        return Err(Error::InvalidParameter(
+                            "dpr must be between 1 and 4".to_owned(),
+                        ));
+                    }
+                    transform.dpr = (dpr > 1).then_some(dpr);
+                }
+                "fit" => transform.fit = val.parse()?,
+                "pos" => transform.position = val.parse()?,
+                "crop" => transform.crop = Some(val.parse()?),
+                "bg" => transform.background = Some(val.parse()?),
+                "rot" => {
+                    let deg: i16 = parse_num(key, &val)?;
+                    if !(-359..=359).contains(&deg) {
+                        return Err(Error::InvalidParameter(
+                            "rot must be between -359 and 359".to_owned(),
+                        ));
+                    }
+                    let norm = deg.rem_euclid(360) as u16;
+                    transform.rotate = (norm != 0).then_some(norm);
+                }
+                "flip" => transform.flip = Some(val.parse()?),
+                "sharpen" => {
+                    let v: u8 = parse_num(key, &val)?;
+                    if !(1..=100).contains(&v) {
+                        return Err(Error::InvalidParameter(
+                            "sharpen must be between 1 and 100".to_owned(),
+                        ));
+                    }
+                    transform.sharpen = Some(v);
+                }
+                "contrast" => {
+                    let v: i8 = parse_num(key, &val)?;
+                    if !(-100..=100).contains(&v) {
+                        return Err(Error::InvalidParameter(
+                            "contrast must be between -100 and 100".to_owned(),
+                        ));
+                    }
+                    transform.contrast = (v != 0).then_some(v);
+                }
+                "brightness" => {
+                    let v: i8 = parse_num(key, &val)?;
+                    if !(-100..=100).contains(&v) {
+                        return Err(Error::InvalidParameter(
+                            "brightness must be between -100 and 100".to_owned(),
+                        ));
+                    }
+                    transform.brightness = (v != 0).then_some(v);
+                }
+                "gamma" => {
+                    let g: f32 = parse_num(key, &val)?;
+                    if !(0.1..=10.0).contains(&g) || !g.is_finite() {
+                        return Err(Error::InvalidParameter(
+                            "gamma must be between 0.1 and 10.0".to_owned(),
+                        ));
+                    }
+                    let h = (g * 100.0).round() as u16;
+                    transform.gamma_hundredths = (h != 100).then_some(h);
+                }
+                "saturation" => {
+                    let v: i8 = parse_num(key, &val)?;
+                    if !(-100..=100).contains(&v) {
+                        return Err(Error::InvalidParameter(
+                            "saturation must be between -100 and 100".to_owned(),
+                        ));
+                    }
+                    transform.saturation = (v != 0).then_some(v);
+                }
+                "blur" => {
+                    let v: u8 = parse_num(key, &val)?;
+                    if !(1..=100).contains(&v) {
+                        return Err(Error::InvalidParameter(
+                            "blur must be between 1 and 100".to_owned(),
+                        ));
+                    }
+                    transform.blur = Some(v);
+                }
+                "pixelate" => {
+                    let v: u8 = parse_num(key, &val)?;
+                    if !(1..=100).contains(&v) {
+                        return Err(Error::InvalidParameter(
+                            "pixelate must be between 1 and 100".to_owned(),
+                        ));
+                    }
+                    transform.pixelate = Some(v);
+                }
+                "filter" => {
+                    for part in val.split(',') {
+                        if part.trim().is_empty() {
+                            return Err(Error::InvalidParameter(
+                                "filter list contains an empty entry".to_owned(),
+                            ));
+                        }
+                        let f: Filter = part.parse()?;
+                        if !transform.filters.contains(&f) {
+                            transform.filters.push(f);
+                        }
+                    }
+                }
+                "fm" => transform.format = Some(val.parse()?),
+                "q" => {
+                    let q: u8 = parse_num(key, &val)?;
+                    if !(1..=100).contains(&q) {
+                        return Err(Error::InvalidParameter(
+                            "q must be between 1 and 100".to_owned(),
+                        ));
+                    }
+                    transform.quality = Some(q);
+                }
+                "s" => signature = Some(val),
+                other => {
+                    return Err(Error::InvalidParameter(format!(
+                        "unknown image parameter `{other}`"
+                    )));
+                }
+            }
+        }
+
+        Ok((transform, signature))
+    }
+
+    /// Validates dimension, DPR, quality, and pixel guardrails against [`ImageConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidParameter`] or [`Error::TooLarge`].
+    pub fn validate(&self, config: &ImageConfig) -> Result<(), Error> {
+        let dpr = u32::from(self.dpr.unwrap_or(1));
+        if dpr == 0 || dpr > 4 {
+            return Err(Error::InvalidParameter(
+                "dpr must be between 1 and 4".to_owned(),
+            ));
+        }
+        let eff_w = self.width.and_then(|w| w.checked_mul(dpr));
+        let eff_h = self.height.and_then(|h| h.checked_mul(dpr));
+        if self.width.is_some() && eff_w.is_none() || self.height.is_some() && eff_h.is_none() {
+            return Err(Error::InvalidParameter("dimension overflow".to_owned()));
+        }
+        if let Some(w) = eff_w
+            && (w == 0 || w > config.max_dimension)
+        {
+            return Err(Error::InvalidParameter(format!(
+                "effective width {w} exceeds IMAGE_MAX_DIMENSION ({})",
+                config.max_dimension
+            )));
+        }
+        if let Some(h) = eff_h
+            && (h == 0 || h > config.max_dimension)
+        {
+            return Err(Error::InvalidParameter(format!(
+                "effective height {h} exceeds IMAGE_MAX_DIMENSION ({})",
+                config.max_dimension
+            )));
+        }
+        if let (Some(w), Some(h)) = (eff_w, eff_h)
+            && u64::from(w) * u64::from(h) > config.max_pixels
+        {
+            return Err(Error::TooLarge {
+                width: w,
+                height: h,
+                max_pixels: config.max_pixels,
+            });
+        }
+        if let Some(q) = self.quality
+            && !(1..=100).contains(&q)
+        {
+            return Err(Error::InvalidParameter(
+                "q must be between 1 and 100".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolves the output format using `Accept` negotiation, `IMAGE_FORMAT`, path extension, or JPEG.
+    #[must_use]
+    pub fn resolve_format(
+        &self,
+        path: &str,
+        accept: Option<&str>,
+        default_format: Option<Format>,
+    ) -> Format {
+        let fallback = default_format
+            .or_else(|| Format::from_path(path))
+            .unwrap_or(Format::Jpeg);
+        match self.format {
+            Some(out) => out.resolve(accept, fallback),
+            None => fallback,
+        }
+    }
+
+    /// Applies the transformation pipeline to `image` enforcing `max_pixels`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TooLarge`] if the output exceeds `max_pixels`.
+    pub fn apply_with_limit(&self, mut image: Image, max_pixels: u64) -> Result<Image, Error> {
+        let bg = self.background.unwrap_or_default();
+
+        // 1. Explicit pre-resize crop
+        if let Some(rect) = self.crop {
+            image = image.crop(rect.width, rect.height, rect.x, rect.y);
+        }
+
+        // 2. Rotation & flip
+        if let Some(deg) = self.rotate
+            && deg != 0
+        {
+            image = image.rotate(deg as i16, bg);
+        }
+        if let Some(flip) = self.flip {
+            image = image.flip(flip);
+        }
+
+        // 3. Resize / Fit (applying DPR)
+        let dpr = u32::from(self.dpr.unwrap_or(1));
+        let target_w = self.width.map(|w| w.saturating_mul(dpr));
+        let target_h = self.height.map(|h| h.saturating_mul(dpr));
+
+        if target_w.is_some() || target_h.is_some() {
+            let (out_w, out_h) =
+                self.output_dimensions(image.width(), image.height(), target_w, target_h);
+            if u64::from(out_w) * u64::from(out_h) > max_pixels {
+                return Err(Error::TooLarge {
+                    width: out_w,
+                    height: out_h,
+                    max_pixels,
+                });
+            }
+            image = match self.fit {
+                Fit::Resize => image.resize(out_w, out_h),
+                Fit::Scale => image.scale(target_w, target_h),
+                Fit::ScaleDown => image.scale_down(target_w, target_h),
+                Fit::Cover => image.cover_at(out_w, out_h, self.position),
+                Fit::Contain => image.contain_at(out_w, out_h, self.position, bg),
+            };
+        }
+
+        // 4. Adjustments & Filters
+        if let Some(b) = self.brightness {
+            image = image.brightness(b);
+        }
+        if let Some(c) = self.contrast {
+            image = image.contrast(c);
+        }
+        if let Some(g) = self.gamma_hundredths {
+            image = image.gamma(f32::from(g) / 100.0);
+        }
+        if let Some(s) = self.saturation {
+            image = image.saturation(s);
+        }
+        if let Some(blur) = self.blur {
+            image = image.blur(blur);
+        }
+        if let Some(sharpen) = self.sharpen {
+            image = image.sharpen(sharpen);
+        }
+        if let Some(pixelate) = self.pixelate {
+            image = image.pixelate(pixelate);
+        }
+        for &filter in &self.filters {
+            image = image.filter(filter);
+        }
+
+        Ok(image)
+    }
+
+    /// Applies the transformation pipeline without changing pixel limits (uses `u64::MAX`).
+    #[must_use]
+    #[allow(clippy::missing_panics_doc)]
+    pub fn apply(&self, image: Image) -> Image {
+        self.apply_with_limit(image, u64::MAX)
+            .expect("u64::MAX pixel limit never overflows")
+    }
+
+    fn output_dimensions(
+        &self,
+        src_w: u32,
+        src_h: u32,
+        target_w: Option<u32>,
+        target_h: Option<u32>,
+    ) -> (u32, u32) {
+        match self.fit {
+            Fit::Resize | Fit::Cover | Fit::Contain => {
+                let (sw, sh) = scaled_size(src_w, src_h, target_w, target_h, true);
+                (target_w.unwrap_or(sw), target_h.unwrap_or(sh))
+            }
+            Fit::Scale => scaled_size(src_w, src_h, target_w, target_h, true),
+            Fit::ScaleDown => scaled_size(src_w, src_h, target_w, target_h, false),
+        }
+    }
+}
+
+/// Normalizes a storage path (strips leading `/`) and rejects unsafe path traversal segments.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidParameter`] if the path is empty or contains `.`, `..`, `\\`, or empty segments.
+pub fn normalize_path(path: &str) -> Result<&str, Error> {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(Error::InvalidParameter(format!(
+            "invalid image path `{path}`"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Computes the canonical 32-character lowercase hex HMAC-SHA256 signature for `(path, transform)`.
+#[must_use]
+#[allow(clippy::missing_panics_doc)]
+pub fn sign(key: &str, path: &str, transform: &Transform) -> String {
+    let norm = path.trim_start_matches('/');
+    let query = transform.query();
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(norm.as_bytes());
+    if !query.is_empty() {
+        mac.update(b"?");
+        mac.update(query.as_bytes());
+    }
+    let bytes = mac.finalize().into_bytes();
+    hex_prefix(&bytes[..16])
+}
+
+/// Verifies `signature` against `(key, path, transform)` in constant time.
+#[must_use]
+#[allow(clippy::missing_panics_doc)]
+pub fn verify(key: &str, path: &str, transform: &Transform, signature: &str) -> bool {
+    let Ok(provided) = decode_hex_16(signature) else {
+        return false;
+    };
+    let norm = path.trim_start_matches('/');
+    let query = transform.query();
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(norm.as_bytes());
+    if !query.is_empty() {
+        mac.update(b"?");
+        mac.update(query.as_bytes());
+    }
+    let expected = mac.finalize().into_bytes();
+    constant_time_eq_16(&expected[..16], &provided)
+}
+
+fn constant_time_eq_16(a: &[u8], b: &[u8; 16]) -> bool {
+    if a.len() != 16 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn decode_hex_16(s: &str) -> Result<[u8; 16], ()> {
+    if s.len() != 32 {
+        return Err(());
+    }
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| ())?;
+    }
+    Ok(out)
+}
+
+fn format_hundredths(v: u16) -> String {
+    if v.is_multiple_of(100) {
+        format!("{}", v / 100)
+    } else if v.is_multiple_of(10) {
+        format!("{}.{}", v / 100, (v % 100) / 10)
+    } else {
+        format!("{}.{:02}", v / 100, v % 100)
+    }
+}
+
+fn parse_num<T: FromStr>(key: &str, value: &str) -> Result<T, Error> {
+    value
+        .trim()
+        .parse::<T>()
+        .map_err(|_| Error::InvalidParameter(format!("invalid `{key}` value `{value}`")))
+}
+
+fn percent_decode(input: &str) -> Result<String, Error> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    .map_err(|_| Error::InvalidParameter("invalid percent-encoding".to_owned()))?;
+                let byte = u8::from_str_radix(hex, 16)
+                    .map_err(|_| Error::InvalidParameter("invalid percent-encoding".to_owned()))?;
+                out.push(byte);
+                i += 3;
+            }
+            b'%' => {
+                return Err(Error::InvalidParameter(
+                    "truncated percent-encoding".to_owned(),
+                ));
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| Error::InvalidParameter("parameter value is not valid UTF-8".to_owned()))
+}

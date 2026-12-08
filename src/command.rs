@@ -33,6 +33,8 @@ pub async fn clear(
     crate::route::resolve_disk(config.cache_disk.as_deref())?
         .delete_directory(&directory)
         .await?;
+    // Drop warm in-memory derivatives too, so a cleared cache is really regenerated.
+    crate::memcache::clear();
 
     match path {
         Some(p) => console.success(format!("Cleared cached images for `{p}`.")),

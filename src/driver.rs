@@ -10,6 +10,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageReader, RgbaImage};
+use rayon::prelude::*;
 
 use crate::Error;
 use crate::format::Format;
@@ -54,6 +55,25 @@ pub trait ImageDriver: fmt::Debug + Send + Sync {
     ///
     /// Returns [`Error::TooLarge`], [`Error::UnsupportedFormat`], or [`Error::Decode`].
     fn decode(&self, bytes: &[u8], max_pixels: u64) -> Result<DecodedImage, Error>;
+
+    /// Decodes `bytes` while hinting the size the pixels will be resized to (`target`, if known).
+    ///
+    /// Drivers may use this to shrink-on-load: decoding a 6 MP JPEG directly at 1/2, 1/4, or
+    /// 1/8 resolution is dramatically cheaper than a full decode followed by a downscale. The
+    /// default implementation ignores the hint and calls [`ImageDriver::decode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`ImageDriver::decode`].
+    fn decode_with_hint(
+        &self,
+        bytes: &[u8],
+        max_pixels: u64,
+        target: Option<(u32, u32)>,
+    ) -> Result<DecodedImage, Error> {
+        let _ = target;
+        self.decode(bytes, max_pixels)
+    }
 
     /// Encodes `image` in `format` with `quality` (`1..=100`, clamped by the driver).
     ///
@@ -119,6 +139,73 @@ impl ImageDriver for PureRustDriver {
         })
     }
 
+    fn decode_with_hint(
+        &self,
+        bytes: &[u8],
+        max_pixels: u64,
+        target: Option<(u32, u32)>,
+    ) -> Result<DecodedImage, Error> {
+        let Some((target_w, target_h)) = target else {
+            return self.decode(bytes, max_pixels);
+        };
+
+        // Only JPEG decode benefits from DCT-domain scaling here.
+        let reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| Error::Decode(e.to_string()))?;
+        let Some(img_fmt) = reader.format() else {
+            return self.decode(bytes, max_pixels);
+        };
+        if Format::from_image_format(img_fmt)? != Format::Jpeg {
+            return self.decode(bytes, max_pixels);
+        }
+
+        // Read header-only metadata: original dimensions (for the pixel guardrail), format, and
+        // EXIF orientation.
+        let mut header = reader
+            .into_decoder()
+            .map_err(|e| Error::Decode(e.to_string()))?;
+        let (src_w, src_h) = header.dimensions();
+        if u64::from(src_w) * u64::from(src_h) > max_pixels {
+            return Err(Error::TooLarge {
+                width: src_w,
+                height: src_h,
+                max_pixels,
+            });
+        }
+        let orientation = header.orientation().ok();
+        drop(header);
+
+        // EXIF orientations 5-8 rotate a quarter turn after decode, so the target (expressed in
+        // the oriented frame) must be swapped into the stored frame before picking a DCT scale.
+        let (target_w, target_h) = if matches!(
+            orientation,
+            Some(
+                image::metadata::Orientation::Rotate90
+                    | image::metadata::Orientation::Rotate270
+                    | image::metadata::Orientation::Rotate90FlipH
+                    | image::metadata::Orientation::Rotate270FlipH
+            )
+        ) {
+            (target_h, target_w)
+        } else {
+            (target_w, target_h)
+        };
+
+        if let Some(rgba) = decode_jpeg_scaled(bytes, src_w, src_h, target_w, target_h) {
+            let mut dynamic = DynamicImage::ImageRgba8(rgba);
+            if let Some(orientation) = orientation {
+                dynamic.apply_orientation(orientation);
+            }
+            return Ok(DecodedImage {
+                rgba: dynamic.into_rgba8(),
+                format: Format::Jpeg,
+            });
+        }
+
+        self.decode(bytes, max_pixels)
+    }
+
     fn encode(&self, image: &RgbaImage, format: Format, quality: u8) -> Result<Vec<u8>, Error> {
         let q = quality.clamp(1, 100);
         let (w, h) = image.dimensions();
@@ -154,8 +241,9 @@ impl ImageDriver for PureRustDriver {
                     .map_err(|e| Error::Encode(e.to_string()))?;
             }
             Format::Avif => {
-                // Speed 6 balances fast on-the-fly encoding with good compression.
-                let encoder = AvifEncoder::new_with_speed_quality(&mut out, 6, q);
+                // `IMAGE_AVIF_SPEED` (0 = slowest/best .. 10 = fastest) trades encode time for
+                // compression. Default 8 keeps on-the-fly AVIF responsive.
+                let encoder = AvifEncoder::new_with_speed_quality(&mut out, avif_speed(), q);
                 encoder
                     .write_image(image.as_raw(), w, h, ColorType::Rgba8.into())
                     .map_err(|e| Error::Encode(e.to_string()))?;
@@ -176,6 +264,78 @@ impl ImageDriver for PureRustDriver {
 
         Ok(out)
     }
+}
+
+/// Scale factor (1, 2, 4, or 8) for JPEG shrink-on-load, or `None` when the requested target is
+/// not at least half the source in both axes.
+fn scale_factor(src_w: u32, src_h: u32, target_w: u32, target_h: u32) -> Option<u32> {
+    let fx = src_w.checked_div(target_w).unwrap_or(8);
+    let fy = src_h.checked_div(target_h).unwrap_or(8);
+    let ratio = fx.min(fy);
+    let mut factor = 1_u32;
+    while factor * 2 <= ratio && factor < 8 {
+        factor *= 2;
+    }
+    (factor >= 2).then_some(factor)
+}
+
+/// Decodes a JPEG at the smallest DCT scale (1/2, 1/4, 1/8) that still covers the target size,
+/// then expands to RGBA. Returns `None` if the pixel layout is unsupported so the caller can fall
+/// back to a full decode.
+fn decode_jpeg_scaled(
+    bytes: &[u8],
+    src_w: u32,
+    src_h: u32,
+    target_w: u32,
+    target_h: u32,
+) -> Option<RgbaImage> {
+    let factor = scale_factor(src_w, src_h, target_w, target_h)?;
+    let requested_w = u16::try_from(src_w / factor).ok()?;
+    let requested_h = u16::try_from(src_h / factor).ok()?;
+
+    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    decoder.scale(requested_w, requested_h).ok()?;
+    let pixels = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let (width, height) = (u32::from(info.width), u32::from(info.height));
+
+    let pixel_count = usize::try_from(width.checked_mul(height)?).ok()?;
+    let mut rgba = vec![0_u8; pixel_count * 4];
+    match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            rgba.par_chunks_exact_mut(4)
+                .enumerate()
+                .for_each(|(i, out)| {
+                    let s = i * 3;
+                    out[0] = pixels[s];
+                    out[1] = pixels[s + 1];
+                    out[2] = pixels[s + 2];
+                    out[3] = 255;
+                });
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            rgba.par_chunks_exact_mut(4)
+                .enumerate()
+                .for_each(|(i, out)| {
+                    let v = pixels[i];
+                    out[0] = v;
+                    out[1] = v;
+                    out[2] = v;
+                    out[3] = 255;
+                });
+        }
+        jpeg_decoder::PixelFormat::L16 | jpeg_decoder::PixelFormat::CMYK32 => return None,
+    }
+
+    RgbaImage::from_raw(width, height, rgba)
+}
+
+/// Reads `IMAGE_AVIF_SPEED` (0..=10), defaulting to 8.
+fn avif_speed() -> u8 {
+    std::env::var("IMAGE_AVIF_SPEED")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .map_or(8, |v| v.min(10))
 }
 
 fn flatten_to_rgb(image: &RgbaImage, bg: [u8; 3]) -> Vec<u8> {

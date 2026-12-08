@@ -13,6 +13,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 
 use crate::format::{Format, OutputFormat};
 use crate::image::{Image, hex_prefix};
+use crate::memcache;
 use crate::transform::{Transform, normalize_path, sign, valid_preset_name, verify};
 use crate::{Error, ImageConfig};
 
@@ -337,21 +338,18 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
     let output_quality = transform.output_quality().unwrap_or(config.quality);
 
     let source = resolve_disk(config.source_disk.as_deref())?;
-    let metadata = source.metadata(&path).await.map_err(map_storage_error)?;
-    if metadata.size > MAX_SOURCE_BYTES {
+    let mem_limit = config.memory_cache_bytes;
+    let (source_size, modified) = source_metadata(mem_limit, &source, &path).await?;
+    if source_size > MAX_SOURCE_BYTES {
         return Err(Error::FileTooLarge {
             max_size: MAX_SOURCE_BYTES,
         }
         .into());
     }
-    let modified = metadata
-        .last_modified
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
 
     let key_hash = cache_hash(
         &path,
-        metadata.size,
+        source_size,
         modified,
         &transform,
         output_format,
@@ -375,40 +373,39 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         output_format.extension()
     );
 
-    if let Ok(cached) = cache.get(&cache_file).await {
-        return Ok(cached_response(
-            cached,
-            output_format,
-            &key_hash,
-            &config,
-            max_age,
-            vary_accept,
-        ));
+    let response_meta = ResponseMeta {
+        format: output_format,
+        key_hash: &key_hash,
+        config: &config,
+        max_age,
+        vary_accept,
+    };
+    if let Some(response) = cached_derivative(&cache, mem_limit, &cache_file, &response_meta).await
+    {
+        return Ok(response);
     }
 
     let _flight_guard = acquire_flight(&cache_file).await;
-    if let Ok(cached) = cache.get(&cache_file).await {
-        return Ok(cached_response(
-            cached,
-            output_format,
-            &key_hash,
-            &config,
-            max_age,
-            vary_accept,
-        ));
+    if let Some(response) = cached_derivative(&cache, mem_limit, &cache_file, &response_meta).await
+    {
+        return Ok(response);
     }
 
+    // Fetch the source first: I/O should not hold a CPU permit.
+    let raw_bytes = source.get(&path).await.map_err(map_storage_error)?;
+
+    // Take the CPU permit only around decode/transform/encode.
     let _permit = cpu_semaphore()
         .acquire()
         .await
         .map_err(|_| Error::Encode("image worker semaphore closed".to_owned()))?;
 
-    let raw_bytes = source.get(&path).await.map_err(map_storage_error)?;
     let max_pixels = config.max_pixels;
     let transform_clone = transform.clone();
+    let decode_target = transform.decode_target();
 
     let encoded = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, Error> {
-        let image = Image::from_bytes_with_limit(&raw_bytes, max_pixels)?;
+        let image = Image::from_bytes_with_limit_and_hint(&raw_bytes, max_pixels, decode_target)?;
         let processed = transform_clone.apply_with_limit(image, max_pixels)?;
         processed.encode(output_format, output_quality)
     })
@@ -416,6 +413,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
     .map_err(|e| Error::Encode(format!("image worker panicked: {e}")))??;
 
     let bytes = Bytes::from(encoded);
+    memcache::put(mem_limit, &cache_file, bytes.clone());
     let _ = cache.put(&cache_file, bytes.clone()).await;
 
     Ok(cached_response(
@@ -479,6 +477,57 @@ fn not_modified_response(
             .body(Body::empty())
             .unwrap_or_else(|_| laravel::axum::http::Response::new(Body::empty())),
     )
+}
+
+async fn source_metadata(mem_limit: u64, source: &Disk, path: &str) -> laravel::Result<(u64, u64)> {
+    if let Some(cached) = memcache::get_meta(mem_limit, path) {
+        return Ok(cached);
+    }
+    let metadata = source.metadata(path).await.map_err(map_storage_error)?;
+    let modified = metadata
+        .last_modified
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    memcache::put_meta(mem_limit, path, metadata.size, modified);
+    Ok((metadata.size, modified))
+}
+
+/// Response headers shared by every derivative served for one request.
+struct ResponseMeta<'a> {
+    format: Format,
+    key_hash: &'a str,
+    config: &'a ImageConfig,
+    max_age: u32,
+    vary_accept: bool,
+}
+
+impl ResponseMeta<'_> {
+    fn respond(&self, bytes: Bytes) -> Response {
+        cached_response(
+            bytes,
+            self.format,
+            self.key_hash,
+            self.config,
+            self.max_age,
+            self.vary_accept,
+        )
+    }
+}
+
+async fn cached_derivative(
+    cache: &Disk,
+    mem_limit: u64,
+    cache_file: &str,
+    meta: &ResponseMeta<'_>,
+) -> Option<Response> {
+    if let Some(cached) = memcache::get(mem_limit, cache_file) {
+        return Some(meta.respond(cached));
+    }
+    if let Ok(cached) = cache.get(cache_file).await {
+        memcache::put(mem_limit, cache_file, cached.clone());
+        return Some(meta.respond(cached));
+    }
+    None
 }
 
 pub(crate) fn resolve_disk(name: Option<&str>) -> laravel::Result<Disk> {

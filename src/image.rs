@@ -322,6 +322,30 @@ impl Image {
         Self::from_bytes_with_driver(bytes, limit, Arc::new(PureRustDriver))
     }
 
+    /// Decodes an image from raw bytes, hinting the size its pixels will be resized to.
+    ///
+    /// When the target is known in advance, drivers can shrink-on-load: a 6 MP JPEG can be
+    /// decoded directly at 1/2, 1/4, or 1/8 resolution, skipping most of the decode cost. The
+    /// hint is advisory only; output geometry is still controlled by the fluent operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TooLarge`], [`Error::UnsupportedFormat`], or [`Error::Decode`].
+    pub fn from_bytes_with_limit_and_hint(
+        bytes: &[u8],
+        limit: u64,
+        target: Option<(u32, u32)>,
+    ) -> Result<Self, Error> {
+        let driver: Arc<dyn ImageDriver> = Arc::new(PureRustDriver);
+        let decoded = driver.decode_with_hint(bytes, limit, target)?;
+        Ok(Self {
+            rgba: decoded.rgba,
+            format: decoded.format,
+            quality: DEFAULT_QUALITY,
+            driver,
+        })
+    }
+
     /// Decodes an image from raw bytes using a custom [`ImageDriver`].
     ///
     /// # Errors
@@ -433,6 +457,11 @@ impl Image {
     #[must_use]
     pub const fn rgba(&self) -> &RgbaImage {
         &self.rgba
+    }
+
+    /// Mutably borrows the underlying RGBA pixel buffer (crate-internal for fused passes).
+    pub(crate) const fn rgba_mut(&mut self) -> &mut RgbaImage {
+        &mut self.rgba
     }
 
     // -------------------------------------------------------------------------

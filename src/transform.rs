@@ -529,6 +529,30 @@ impl Transform {
         self.quality
     }
 
+    /// Computes the size this transform will resize to, expressed in the *decoded* image's frame
+    /// (before rotation), so a driver can shrink-on-load.
+    ///
+    /// Returns `None` when there is no resize, when an explicit `crop` is set (its rectangle is in
+    /// full-resolution source pixels), or for arbitrary-angle rotations (the canvas grows).
+    #[must_use]
+    pub(crate) fn decode_target(&self) -> Option<(u32, u32)> {
+        if self.crop.is_some() || !matches!(self.rotate, None | Some(0 | 90 | 180 | 270)) {
+            return None;
+        }
+        let dpr = u32::from(self.dpr.unwrap_or(1));
+        let width = self.width.map_or(0, |w| w.saturating_mul(dpr));
+        let height = self.height.map_or(0, |h| h.saturating_mul(dpr));
+        if width == 0 && height == 0 {
+            return None;
+        }
+        // A quarter turn swaps the axes between the decoded frame and the output frame.
+        if matches!(self.rotate, Some(90 | 270)) {
+            Some((height, width))
+        } else {
+            Some((width, height))
+        }
+    }
+
     /// Serializes the transform in canonical parameter order, omitting default values.
     #[must_use]
     pub fn query(&self) -> String {
@@ -826,25 +850,41 @@ impl Transform {
     fn apply_inner(&self, mut image: Image, max_pixels: Option<u64>) -> Result<Image, Error> {
         let bg = self.background.unwrap_or_default();
 
+        // Right-angle rotations commute with resizing when the target dimensions are swapped for
+        // 90/270, so run them after the resize on far fewer pixels. Arbitrary angles expand the
+        // canvas, so they stay before the resize.
+        //
+        // Only safe when the crop/padding anchor is centred: `pos=top` (or a focal point) is
+        // expressed in the rotated/flipped frame, so with a non-centre anchor the rotation and
+        // flip must happen first or `cover`/`contain` would keep the wrong edge.
+        let right_angle = self.position == Position::Center
+            && matches!(self.rotate, None | Some(0 | 90 | 180 | 270));
+        let swap_dims = right_angle && matches!(self.rotate, Some(90 | 270));
+
         // 1. Explicit pre-resize crop
         if let Some(rect) = self.crop {
             image = image.crop(rect.width, rect.height, rect.x, rect.y);
         }
 
-        // 2. Rotation & flip
-        if let Some(deg) = self.rotate
-            && deg != 0
-        {
-            image = image.rotate(deg as i16, bg);
-        }
-        if let Some(flip) = self.flip {
-            image = image.flip(flip);
+        // 2a. Arbitrary rotation & flips happen before the resize (canvas grows with the angle).
+        if !right_angle {
+            if let Some(deg) = self.rotate
+                && deg != 0
+            {
+                image = image.rotate(deg as i16, bg);
+            }
+            if let Some(flip) = self.flip {
+                image = image.flip(flip);
+            }
         }
 
         // 3. Resize / Fit (applying DPR)
         let dpr = u32::from(self.dpr.unwrap_or(1));
-        let target_w = self.width.map(|w| w.saturating_mul(dpr));
-        let target_h = self.height.map(|h| h.saturating_mul(dpr));
+        let mut target_w = self.width.map(|w| w.saturating_mul(dpr));
+        let mut target_h = self.height.map(|h| h.saturating_mul(dpr));
+        if swap_dims {
+            core::mem::swap(&mut target_w, &mut target_h);
+        }
 
         if target_w.is_some() || target_h.is_some() {
             let (out_w, out_h) =
@@ -867,15 +907,25 @@ impl Transform {
             };
         }
 
-        // 4. Adjustments & Filters
-        if let Some(b) = self.brightness {
-            image = image.brightness(b);
+        // 3b. Right-angle rotation & flips run on the resized pixels.
+        if right_angle {
+            if let Some(deg) = self.rotate
+                && deg != 0
+            {
+                image = image.rotate(deg as i16, bg);
+            }
+            if let Some(flip) = self.flip {
+                image = image.flip(flip);
+            }
         }
-        if let Some(c) = self.contrast {
-            image = image.contrast(c);
-        }
-        if let Some(g) = self.gamma_hundredths {
-            image = image.gamma(f32::from(g) / 100.0);
+
+        // 4. Adjustments & Filters. Brightness, contrast, and gamma are per-channel LUTs, so
+        // compose them into a single LUT and make one pass over the pixels.
+        let gamma = self.gamma_hundredths.map(|g| f32::from(g) / 100.0);
+        if let Some(lut) =
+            crate::filters::combined_adjustment_lut(self.brightness, self.contrast, gamma)
+        {
+            crate::filters::apply_rgb_lut(image.rgba_mut(), &lut);
         }
         if let Some(s) = self.saturation {
             image = image.saturation(s);
@@ -1049,4 +1099,21 @@ fn percent_decode(input: &str) -> Result<String, Error> {
     }
     String::from_utf8(out)
         .map_err(|_| Error::InvalidParameter("parameter value is not valid UTF-8".to_owned()))
+}
+
+#[cfg(test)]
+mod decode_target_tests {
+    use super::Transform;
+
+    #[test]
+    fn decode_target_is_disabled_for_crop_and_arbitrary_rotation() {
+        let base = Transform::new().width(100).height(50);
+        assert_eq!(base.decode_target(), Some((100, 50)));
+        // Crop rectangles are in full-resolution source pixels.
+        assert_eq!(base.clone().crop(10, 10, 0, 0).decode_target(), None);
+        assert_eq!(base.clone().rotate(45).decode_target(), None);
+        // Quarter turns swap the axes into the decoded frame.
+        assert_eq!(base.clone().rotate(90).decode_target(), Some((50, 100)));
+        assert_eq!(base.rotate(180).decode_target(), Some((100, 50)));
+    }
 }

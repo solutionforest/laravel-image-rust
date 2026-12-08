@@ -1,5 +1,5 @@
-//! Route-level benchmark for the signed `/img` cache-hit path and the animated pass-through /
-//! first-frame paths added in AHL-702.
+//! Route-level benchmark for the signed `/img` cache-hit path and the cold (cache-miss)
+//! animated pass-through / first-frame paths added in AHL-702.
 //!
 //! Run with:
 //!
@@ -113,6 +113,34 @@ async fn measure_route(app: &Application, signed: &str, iterations: u32, label: 
     println!("{label:<34} {iterations:>5} {per_micros:>10.1} us/op");
 }
 
+/// Times cold requests: the memory LRU is off and the cache disk is cleared before every
+/// request (outside the timer), so each iteration takes the full cache-miss path.
+async fn measure_route_cold(app: &Application, signed: &str, iterations: u32, label: &str) {
+    let drop_cache = || {
+        app.scope(async || {
+            storage::disk("local")
+                .expect("local disk")
+                .delete_directory(".image-cache")
+                .await
+                .expect("drop cache");
+        })
+    };
+
+    for _ in 0..3 {
+        drop_cache().await;
+        app.get(signed).await.assert_ok();
+    }
+    let mut total = std::time::Duration::ZERO;
+    for _ in 0..iterations {
+        drop_cache().await;
+        let start = Instant::now();
+        app.get(signed).await.assert_ok();
+        total += start.elapsed();
+    }
+    let per_micros = total.as_secs_f64() * 1_000_000.0 / f64::from(iterations);
+    println!("{label:<34} {iterations:>5} {per_micros:>10.1} us/op");
+}
+
 #[tokio::main]
 async fn main() {
     println!("{:<34} {:>5} {:>10}", "scenario", "iters", "us/op");
@@ -154,17 +182,18 @@ async fn main() {
         measure_route(&app, &signed, 400, "cache hit (in-memory LRU)").await;
     }
 
-    // Animated GIF: default pass-through (no transform) versus explicitly flattening the
-    // first frame. The 10-frame fixture is tiny, so these measure route overhead, not pixel work.
+    // Animated WebP, cold: default pass-through (no transform) versus explicitly flattening
+    // the first frame. The memory LRU is off and the cache disk is cleared before every
+    // request, so these measure the AHL-702 code paths rather than a cache hit.
     let animated = include_bytes!("../tests/fixtures/animated.webp").to_vec();
     {
-        let app = build_app(4 << 20).await;
+        let app = build_app(0).await;
         let _fake = seed_source(&app, "anim/sticker.webp", animated.clone()).await;
         let signed = signed_url(&app, "anim/sticker.webp", Transform::new()).await;
-        measure_route(&app, &signed, 400, "animated WebP pass-through").await;
+        measure_route_cold(&app, &signed, 200, "animated WebP pass-through (cold)").await;
     }
     {
-        let app = build_app(4 << 20).await;
+        let app = build_app(0).await;
         let _fake = seed_source(&app, "anim/sticker.webp", animated).await;
         let signed = signed_url(
             &app,
@@ -178,6 +207,6 @@ async fn main() {
                 .quality(82),
         )
         .await;
-        measure_route(&app, &signed, 200, "animated first frame -> GIF").await;
+        measure_route_cold(&app, &signed, 200, "animated first frame -> GIF (cold)").await;
     }
 }

@@ -319,7 +319,7 @@ cargo run --release --example bench
 | Cover 400×400 → AVIF q82 | — | **49.5 ms** |
 | Cover 400×400 + sharpen + contrast + warm → WebP q82 | 32.1 ms | 31.5 ms |
 | Thumbnail 200×200 → WebP q80 | 30.0 ms | 29.3 ms |
-| Cover 400×400 → JPEG q82, Display-P3 source (ICC kept) | — | **29.3 ms** |
+| Cover 400×400 → JPEG q82, ICC-tagged source (profile kept) | — | **29.3 ms** |
 
 ¹ `25.7 ms` is a best-case idle run; under sustained load the same path measures 29–30 ms. The shrink-on-load hint is worth ~5–19% depending on machine state; the ICC row and the plain full-decode path show no measurable cost from the AHL-702 profile handling.
 
@@ -334,20 +334,22 @@ What changed:
 
 ### Cache-hit and AHL-702 code paths
 
-[`examples/bench_route.rs`](examples/bench_route.rs) drives the real Axum `/img` handler (HMAC verify → cache lookup → response) rather than the fluent API, so it measures the warm paths users actually hit:
+[`examples/bench_route.rs`](examples/bench_route.rs) drives the real Axum `/img` handler (HMAC verify → cache lookup → response) rather than the fluent API:
 
 ```sh
 cargo run --release --example bench_route
 ```
 
-| Path | Latency |
-| --- | :---: |
-| Cache hit, cache disk only (`IMAGE_MEMORY_CACHE_BYTES` unset) | 85 µs |
-| Cache hit, in-memory LRU (`IMAGE_MEMORY_CACHE_BYTES` set) | **10 µs** |
-| Animated WebP pass-through (identity transform) | 7.6 µs |
-| Animated source → first frame → GIF 200×200 | 9.9 µs |
+| Path | M3 Max | Linux, AMD EPYC (4 vCPU)¹ |
+| --- | :---: | :---: |
+| Cache hit, cache disk only (`IMAGE_MEMORY_CACHE_BYTES` unset) | 85 µs | 323 µs |
+| Cache hit, in-memory LRU (`IMAGE_MEMORY_CACHE_BYTES` set) | **10 µs** | **26 µs** |
+| Animated WebP pass-through, cold (identity transform) | — | 0.67 ms |
+| Animated WebP → first frame → cover 200×200 → GIF, cold | — | 2.2 ms |
 
-The in-memory LRU removes the source metadata stat and cache-disk read, making a warm request ~8× cheaper; on S3 the saving is larger still. The animated pass-through and first-frame paths are route/metadata-bound (single-digit µs), and the ICC row above matches the non-ICC path, so AHL-702 added no measurable cold-path cost.
+¹ The animated rows are cache misses: the memory LRU is off and the cache disk is cleared before every request. They were measured on a different machine than the M3 Max tables, so the cache-hit rows are repeated there for scale. The fixture is the small 10-frame `tests/fixtures/animated.webp`.
+
+The in-memory LRU removes the source metadata stat and cache-disk read, making a warm request ~8–12× cheaper; on S3 the saving is larger still. Pass-through serves the container without decoding it, so it costs about one cache-disk write more than a disk cache hit. The first-frame path is new work, not a slowdown of an existing path. The ICC row above matches the non-ICC path, so AHL-702 added no measurable cost to the regular cold path.
 
 ### Same-language comparison
 

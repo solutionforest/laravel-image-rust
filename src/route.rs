@@ -400,7 +400,11 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
     // animated source is served verbatim so stickers keep their frames; flipping to `anim=first`
     // or requesting geometry takes the re-encode path below.
     let animation = crate::animation::detect(&raw_bytes);
-    if animation.animated && transform.is_identity() && !strip_icc {
+    if animation.animated
+        && transform.is_identity()
+        && !strip_icc
+        && output_format == animation.format
+    {
         memcache::put(mem_limit, &cache_file, raw_bytes.clone());
         let _ = cache.put(&cache_file, raw_bytes.clone()).await;
         return Ok(cached_response(

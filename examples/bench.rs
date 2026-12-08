@@ -54,7 +54,7 @@ fn synthetic_source() -> Vec<u8> {
         .expect("encode synthetic source")
 }
 
-fn measure<F>(name: &str, iterations: u32, mut run: F)
+fn measure<F>(name: &str, iterations: u32, mut run: F) -> f64
 where
     F: FnMut(),
 {
@@ -69,6 +69,36 @@ where
     let per_op_ms = elapsed.as_secs_f64() * 1000.0 / f64::from(iterations);
     let ops_per_sec = 1000.0 / per_op_ms;
     println!("{name:<34} {iterations:>5} {per_op_ms:>10.2} {ops_per_sec:>12.1}");
+    per_op_ms
+}
+
+/// Same-language baseline: the plain `image` crate (`imageops::resize` + JPEG encode) doing the
+/// same cover-crop-to-400x400 and JPEG q82 work as the crate under test.
+fn image_crate_cover_jpeg(source: &[u8], dst: u32, quality: u8) -> Vec<u8> {
+    let decoded = image::load_from_memory(source).unwrap().to_rgba8();
+    let (src_w, src_h) = decoded.dimensions();
+
+    let scale = f64::max(
+        f64::from(dst) / f64::from(src_w),
+        f64::from(dst) / f64::from(src_h),
+    );
+    let scaled_w = ((f64::from(src_w) * scale).round() as u32).max(dst);
+    let scaled_h = ((f64::from(src_h) * scale).round() as u32).max(dst);
+
+    let resized = image::imageops::resize(
+        &decoded,
+        scaled_w,
+        scaled_h,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let x = (scaled_w - dst) / 2;
+    let y = (scaled_h - dst) / 2;
+    let cropped = image::imageops::crop_imm(&resized, x, y, dst, dst).to_image();
+
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+    encoder.encode_image(&cropped).unwrap();
+    out
 }
 
 fn main() {
@@ -88,7 +118,7 @@ fn main() {
         black_box(image.dimensions());
     });
 
-    measure("cover 400x400 -> JPEG q82", 30, || {
+    let ours_jpeg_ms = measure("cover 400x400 -> JPEG q82", 30, || {
         let bytes = Image::from_bytes(black_box(&source))
             .unwrap()
             .cover(400, 400)
@@ -134,4 +164,14 @@ fn main() {
             .unwrap();
         black_box(bytes.len());
     });
+
+    println!();
+    println!("Same-language comparison (decode + cover 400x400 -> JPEG q82):");
+    let baseline_ms = measure("plain image crate (imageops)", 30, || {
+        black_box(image_crate_cover_jpeg(&source, 400, 82).len());
+    });
+    println!(
+        "this crate {ours_jpeg_ms:.2} ms vs image crate {baseline_ms:.2} ms -> {:.2}x faster",
+        baseline_ms / ours_jpeg_ms
+    );
 }

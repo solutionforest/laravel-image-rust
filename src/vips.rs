@@ -128,7 +128,7 @@ impl ImageDriver for VipsDriver {
         Ok(DecodedImage {
             rgba,
             format,
-            icc_profile: icc::raw_profile(bytes),
+            icc_profile: icc::rgb_profile(icc::raw_profile(bytes)),
         })
     }
 
@@ -180,7 +180,7 @@ impl ImageDriver for VipsDriver {
         Ok(DecodedImage {
             rgba,
             format: Format::Jpeg,
-            icc_profile: icc::raw_profile(bytes),
+            icc_profile: icc::rgb_profile(icc::raw_profile(bytes)),
         })
     }
 

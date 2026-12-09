@@ -15,14 +15,41 @@ pub enum SourceIcc {
     NonSrgb,
 }
 
+/// Returns whether `profile` is an ICC profile whose data colour space is RGB.
+///
+/// The data colour space signature lives at bytes 16..20 of the ICC header (ISO 15076-1). Only
+/// `RGB ` profiles describe RGB pixels; `CMYK `, `GRAY` etc. do not, so they must never be
+/// re-embedded into the RGB/RGBA output we encode.
+#[must_use]
+pub(crate) fn is_rgb_profile(profile: &[u8]) -> bool {
+    profile.get(16..20) == Some(b"RGB ".as_slice())
+}
+
+/// Drops an embedded ICC profile that does not describe RGB data.
+///
+/// Decoding always converts pixels to RGB/RGBA, so a non-RGB profile (such as the `CMYK ` profile
+/// of a CMYK JPEG) would no longer match the pixels after conversion.
+#[must_use]
+pub(crate) fn rgb_profile(profile: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    profile.filter(|bytes| is_rgb_profile(bytes))
+}
+
 /// Classifies an embedded ICC profile: a `desc`/`mluc` description containing `sRGB` is treated as
-/// sRGB, an absent profile as [`SourceIcc::None`], and anything else as [`SourceIcc::NonSrgb`].
+/// sRGB, an absent or non-RGB profile as [`SourceIcc::None`], and anything else as
+/// [`SourceIcc::NonSrgb`].
+///
+/// Non-RGB profiles are stripped on decode, so they must classify as [`SourceIcc::None`] rather
+/// than [`SourceIcc::NonSrgb`]; otherwise `fm=auto` would needlessly fall back from AVIF to WebP
+/// for a profile that is never written to the output.
 #[must_use]
 pub(crate) fn classify(profile: Option<&[u8]>) -> SourceIcc {
-    profile.map_or(SourceIcc::None, |bytes| match description(bytes) {
-        Some(text) if text.to_ascii_lowercase().contains("srgb") => SourceIcc::Srgb,
-        _ => SourceIcc::NonSrgb,
-    })
+    profile.filter(|bytes| is_rgb_profile(bytes)).map_or(
+        SourceIcc::None,
+        |bytes| match description(bytes) {
+            Some(text) if text.to_ascii_lowercase().contains("srgb") => SourceIcc::Srgb,
+            _ => SourceIcc::NonSrgb,
+        },
+    )
 }
 
 /// Reads the source header (no pixel decode) and classifies its embedded ICC profile.
@@ -112,11 +139,12 @@ fn parse_tag(tag: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SourceIcc, classify, description};
+    use super::{SourceIcc, classify, description, is_rgb_profile};
 
     fn profile_with_desc(text: &str) -> Vec<u8> {
         // Minimal ICC profile: 128-byte header, one `desc` tag at offset 144.
         let mut out = vec![0u8; 128];
+        out[16..20].copy_from_slice(b"RGB "); // data colour space signature
         out.extend_from_slice(&1u32.to_be_bytes()); // tag count
         out.extend_from_slice(b"desc");
         out.extend_from_slice(&144u32.to_be_bytes());
@@ -141,7 +169,6 @@ mod tests {
             classify(Some(&profile_with_desc("Display P3"))),
             SourceIcc::NonSrgb
         );
-        assert_eq!(classify(Some(b"not a profile")), SourceIcc::NonSrgb);
         assert_eq!(
             description(&profile_with_desc("Display P3")).as_deref(),
             Some("Display P3")
@@ -149,11 +176,34 @@ mod tests {
     }
 
     #[test]
+    fn non_rgb_profiles_classify_as_none() {
+        let mut cmyk = profile_with_desc("CMYK custom press profile");
+        cmyk[12..24].copy_from_slice(b"CMYKCMYKCMYK");
+        assert!(!is_rgb_profile(&cmyk));
+        assert_eq!(classify(Some(&cmyk)), SourceIcc::None);
+
+        assert!(!is_rgb_profile(b"not a profile"));
+        assert_eq!(classify(Some(b"not a profile")), SourceIcc::None);
+        assert_eq!(classify(Some(b"")), SourceIcc::None);
+    }
+
+    #[test]
     fn fixture_descriptions_are_recognised() {
-        let p3 = description(include_bytes!("../tests/fixtures/DisplayP3.icc")).unwrap_or_default();
-        assert!(p3.to_ascii_lowercase().contains("display p3"));
-        let adobe =
-            description(include_bytes!("../tests/fixtures/AdobeRGB1998.icc")).unwrap_or_default();
-        assert!(adobe.to_ascii_lowercase().contains("adobe rgb"));
+        let p3 = include_bytes!("../tests/fixtures/DisplayP3.icc");
+        let adobe = include_bytes!("../tests/fixtures/AdobeRGB1998.icc");
+        assert!(is_rgb_profile(p3));
+        assert!(is_rgb_profile(adobe));
+        assert!(
+            description(p3)
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains("display p3")
+        );
+        assert!(
+            description(adobe)
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains("adobe rgb")
+        );
     }
 }

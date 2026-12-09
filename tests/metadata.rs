@@ -9,6 +9,9 @@ use laravel_image::{Format, Image};
 fn synthetic_icc() -> Vec<u8> {
     let mut profile = b"SFICC\x00\x00\x00\x04".to_vec();
     profile.extend((0u8..=127).cycle().take(600));
+    // Valid ICC header data colour space signature: pixels are decoded to RGB, so the profile
+    // must describe RGB data to be kept.
+    profile[16..20].copy_from_slice(b"RGB ");
     profile
 }
 
@@ -206,6 +209,77 @@ fn display_p3_and_adobe_rgb_profiles_round_trip_with_description() {
         assert!(
             icc_description(profile).contains(expected),
             "{expected} description should survive the round-trip"
+        );
+    }
+}
+
+/// PSNR between two RGBA buffers of equal dimensions (30 dB is a generous lossy-codec tolerance).
+fn psnr(expected: &image::RgbaImage, actual: &image::RgbaImage) -> f64 {
+    assert_eq!(expected.dimensions(), actual.dimensions());
+    let mut squared = 0.0_f64;
+    for (a, b) in expected.pixels().zip(actual.pixels()) {
+        for channel in 0..3 {
+            let delta = f64::from(a[channel]) - f64::from(b[channel]);
+            squared = delta.mul_add(delta, squared);
+        }
+    }
+    let pixels = f64::from(expected.width() * expected.height()) * 3.0;
+    let mse = squared / pixels;
+    if mse == 0.0 {
+        f64::INFINITY
+    } else {
+        10.0 * (255.0_f64 * 255.0 / mse).log10()
+    }
+}
+
+#[test]
+fn cmyk_icc_profile_is_dropped_on_decode_and_reencode() {
+    let source = include_bytes!("fixtures/cmyk.jpg");
+
+    let decoded = Image::from_bytes(source).expect("decode CMYK JPEG");
+    assert_eq!(decoded.format(), Format::Jpeg);
+    assert!(
+        decoded.icc_profile().is_none(),
+        "the CMYK ICC profile must be dropped when pixels are decoded to RGB"
+    );
+
+    let reference = image::load_from_memory(
+        &decoded
+            .clone()
+            .resize(32, 24)
+            .encode(Format::Png, 100)
+            .unwrap(),
+    )
+    .expect("decode reference PNG")
+    .to_rgba8();
+    let first = reference.get_pixel(0, 0);
+    assert!(
+        reference.pixels().any(|pixel| pixel != first),
+        "decoded CMYK pixels should keep their structure"
+    );
+
+    let cases: [(Format, &[u8]); 3] = [
+        (Format::Jpeg, b"ICC_PROFILE"),
+        (Format::Png, b"iCCP"),
+        (Format::Webp, b"ICCP"),
+    ];
+    for (format, marker) in cases {
+        let out = decoded
+            .clone()
+            .resize(32, 24)
+            .encode(format, 85)
+            .expect("re-encode CMYK source");
+        assert!(
+            !contains_subslice(&out, marker),
+            "{format:?} output must not carry an ICC profile"
+        );
+        let pixels = image::load_from_memory(&out)
+            .expect("decode re-encoded output")
+            .to_rgba8();
+        assert_eq!(pixels.dimensions(), (32, 24));
+        assert!(
+            psnr(&reference, &pixels) >= 30.0,
+            "{format:?} output should keep the RGB pixels intact"
         );
     }
 }

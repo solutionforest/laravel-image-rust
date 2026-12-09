@@ -14,8 +14,8 @@ use laravel::http::IntoResponse;
 use laravel::storage::{self, Bytes};
 use laravel::testing::prelude::*;
 use laravel_image::{
-    Color, Filter, Fit, Format, Image, ImageConfig, ImageServiceProvider, Transform,
-    signed_preset_url, signed_url_until, srcset, srcset_dpr, url,
+    Color, Filter, Fit, Format, Image, ImageConfig, ImageServiceProvider, Transform, sign,
+    signed_preset_url, signed_url, signed_url_until, srcset, srcset_dpr, url,
 };
 
 const TEST_KEY: &str = "base64:solutionforest-test-key-32-bytes";
@@ -1029,4 +1029,92 @@ async fn cmyk_source_negotiates_avif_for_fm_auto() {
         Some("image/avif"),
         "a CMYK profile is stripped on decode, so fm=auto must negotiate AVIF"
     );
+}
+
+#[tokio::test]
+async fn head_requests_answer_a_get_route() {
+    let app = test_app(false).await;
+    let signed = app
+        .scope(async || {
+            let _fake = storage::fake("local");
+            let png = Image::create_with_color(64, 48, Color::rgb(20, 120, 200))
+                .to_png()
+                .to_bytes()
+                .expect("seed png");
+            storage::disk("local")
+                .expect("local disk")
+                .put("photos/head.png", Bytes::from(png))
+                .await
+                .expect("put seed");
+            url(
+                "photos/head.png",
+                &Transform::new().width(24).format(Format::Png),
+            )
+            .expect("url")
+        })
+        .await;
+
+    let get = app.get(&signed).await;
+    get.assert_ok();
+    let etag = get.header("etag").expect("etag").to_owned();
+
+    // Routes are matched per HTTP method in framework 0.3; a `GET` route must still answer `HEAD`.
+    let head = app.request(laravel::http::Method::HEAD, &signed).await;
+    head.assert_ok();
+    assert_eq!(head.header("etag"), Some(etag.as_str()));
+}
+
+#[tokio::test]
+async fn previous_app_key_verifies_and_bad_signature_fails() {
+    const OLD_KEY: &str = "base64:previous-rotation-key-32-bytes";
+    let app = Application::configure()
+        .with_providers(|providers| {
+            providers.add(ImageServiceProvider);
+        })
+        .with_config(move |config, _| {
+            config.app.key = Some(TEST_KEY.to_owned());
+            config.app.previous_keys = vec![OLD_KEY.to_owned()];
+            let img = config.section_mut::<ImageConfig>();
+            img.max_dimension = 1000;
+            img.max_pixels = 1_000_000;
+        })
+        .create();
+    app.boot().await.expect("boot app");
+
+    let transform = Transform::new().width(16);
+    let (old_url, current_url, current_sig) = app
+        .scope(async || {
+            let _fake = storage::fake("local");
+            let png = Image::create_with_color(64, 64, Color::rgb(30, 60, 90))
+                .to_png()
+                .to_bytes()
+                .expect("seed png");
+            storage::disk("local")
+                .expect("local disk")
+                .put("photos/rot.png", Bytes::from(png))
+                .await
+                .expect("put seed");
+            let current = url("photos/rot.png", &transform).expect("current url");
+            let sig = current
+                .rsplit_once("&s=")
+                .map(|(_, sig)| sig.to_owned())
+                .expect("signature param");
+            (
+                signed_url("/img", OLD_KEY, "photos/rot.png", &transform).expect("old url"),
+                current,
+                sig,
+            )
+        })
+        .await;
+
+    // A link signed before the key rotation (previous key) still verifies.
+    app.get(&old_url).await.assert_ok();
+    // Current URLs are signed with the current key only, never a previous key.
+    app.get(&current_url).await.assert_ok();
+    assert_eq!(current_sig, sign(TEST_KEY, "photos/rot.png", &transform));
+    assert_ne!(current_sig, sign(OLD_KEY, "photos/rot.png", &transform));
+
+    // A signature from a key that is neither current nor previous fails.
+    let forged = signed_url("/img", "attacker-key", "photos/rot.png", &transform).expect("forged");
+    app.get(&forged).await.assert_status(403);
 }

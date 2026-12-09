@@ -434,12 +434,38 @@ impl Image {
     /// Returns storage or decode errors.
     pub async fn from_storage(path: &str, disk: Option<&str>) -> laravel::Result<Self> {
         let disk_handle = crate::route::resolve_disk(disk)?;
-        let bytes = disk_handle.get(path).await?;
+        let bytes = disk_handle
+            .get_with_limit(path, crate::route::MAX_SOURCE_BYTES)
+            .await?;
         Ok(Self::from_bytes_with_driver(
             &bytes,
             max_pixels(),
             crate::configured_driver()?,
         )?)
+    }
+
+    /// Decodes an image from a Laravel HTTP upload (Laravel PHP `Image::fromUpload` parity).
+    ///
+    /// The upload is read fully into memory, capped at the same 64 MiB source limit the signed
+    /// route uses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when the upload cannot be read, [`Error::FileTooLarge`] when it
+    /// exceeds the source limit, or decode errors from [`Image::from_bytes`].
+    pub async fn from_upload(upload: &laravel::http::UploadedFile) -> Result<Self, Error> {
+        let too_large = Error::FileTooLarge {
+            max_size: crate::route::MAX_SOURCE_BYTES,
+        };
+        // Reject on the recorded size before reading the temp file into memory.
+        if upload.size() > crate::route::MAX_SOURCE_BYTES {
+            return Err(too_large);
+        }
+        let bytes = upload.bytes().await.map_err(|e| Error::Io(e.to_string()))?;
+        if bytes.len() as u64 > crate::route::MAX_SOURCE_BYTES {
+            return Err(too_large);
+        }
+        Self::from_bytes_with_driver(&bytes, max_pixels(), crate::configured_driver()?)
     }
 
     /// Fetches and decodes an image from a remote URL with the default SSRF policy.

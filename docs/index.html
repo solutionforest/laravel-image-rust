@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Laravel Image for Rust | Image manipulation and signed URLs</title>
+  <meta name="description" content="Resize, crop, sharpen, and filter images in Laravel Rust. Learn the fluent image API, signed image URLs, responsive presets, and derivative caching.">
+  <link rel="canonical" href="https://solutionforest.github.io/laravel-image-rust/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Laravel Image for Rust">
+  <meta property="og:title" content="Laravel Image for Rust">
+  <meta property="og:description" content="Resize, crop, sharpen, and filter images in Laravel Rust. Learn the fluent image API, signed image URLs, responsive presets, and derivative caching.">
+  <meta property="og:url" content="https://solutionforest.github.io/laravel-image-rust/">
+  <meta property="og:image" content="https://solutionforest.github.io/laravel-image-rust/assets/social.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Copper sandstone cliffs frame a turquoise river at sunset">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Laravel Image for Rust">
+  <meta name="twitter:description" content="Resize, crop, sharpen, and filter images in Laravel Rust. Learn the fluent image API, signed image URLs, responsive presets, and derivative caching.">
+  <meta name="twitter:image" content="https://solutionforest.github.io/laravel-image-rust/assets/social.jpg">
+  <meta name="twitter:image:alt" content="Copper sandstone cliffs frame a turquoise river at sunset">
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="./">Laravel Image <span>/ Rust</span></a>
+      <nav aria-label="Documentation">
+        <a href="#quick-start">Quick start</a>
+        <a href="#signed-urls">Signed URLs</a>
+        <a href="#reference">Reference</a>
+        <a href="https://github.com/solutionforest/laravel-image-rust">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <div class="hero">
+      <div>
+        <h1>Laravel Image for Rust</h1>
+        <p>Crop, resize, sharpen, and filter images in your Laravel Rust app. Generate thumbnails with the fluent API or serve responsive variants on demand through signed URLs.</p>
+        <div class="actions">
+          <a class="button primary" href="#quick-start">Get started</a>
+          <a class="button" href="#signed-urls">Serve signed images</a>
+        </div>
+      </div>
+      <figure>
+        <img src="assets/cover.webp" width="1200" height="800" alt="Copper sandstone cliffs frame a turquoise river at sunset" fetchpriority="high">
+        <figcaption>Cover image for the thumbnail example</figcaption>
+      </figure>
+    </div>
+
+    <section id="quick-start" aria-labelledby="quick-start-title">
+      <h2 id="quick-start-title">Create your first thumbnail</h2>
+      <p>Requires Rust 1.99 and Laravel Rust 0.2. <a href="assets/cover.webp" download="hero.webp">Download the cover image</a> and save it as <code>hero.webp</code> in your working directory to try the crop.</p>
+      <div class="grid">
+        <article>
+          <h3>Install the library</h3>
+          <pre tabindex="0"><code>[dependencies]
+solutionforest-laravel-image = { git = &quot;https://github.com/solutionforest/laravel-image-rust&quot; }</code></pre>
+          <p>The default WebP encoder is lossless. Enable the <code>webp-lossy</code> Cargo feature for lossy WebP encoding with libwebp.</p>
+        </article>
+        <article>
+          <h3>Crop, sharpen, and save</h3>
+          <pre tabindex="0"><code>use laravel_image::{Image, Position};
+
+Image::from_path(&quot;hero.webp&quot;)?
+    .cover_at(640, 400, Position::focal(0.5, 0.35))
+    .sharpen(15)
+    .contrast(10)
+    .to_webp()
+    .save(&quot;hero-card.webp&quot;)?;</code></pre>
+          <p>The focal point keeps the upper center of the image in the 640 × 400 crop. The chain then sharpens the result, adjusts contrast, and writes WebP.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="signed-urls" aria-labelledby="signed-urls-title">
+      <h2 id="signed-urls-title">Serve signed image variants</h2>
+      <p>Register the package during application setup to mount <code>GET /img/{*path}</code>. Place <code>photos/hero.jpg</code> on the configured source disk. Keep the signing key on the server and generate URLs from your app.</p>
+      <div class="grid">
+        <article>
+          <h3>Register and configure the route</h3>
+          <pre tabindex="0"><code>use laravel::Application;
+use laravel_image::ImageServiceProvider;
+
+let app = Application::configure()
+    .with_providers(|providers| {
+        providers.add(ImageServiceProvider);
+    });</code></pre>
+          <pre tabindex="0"><code>IMAGE_PRESETS=&quot;card=w=640&amp;h=400&amp;fit=cover&amp;fm=auto&quot;</code></pre>
+          <p>Set <code>IMAGE_SIGN_KEY</code> to a dedicated secret, or use the <code>APP_KEY</code> fallback. Set <code>IMAGE_SOURCE_DISK</code> and <code>IMAGE_CACHE_DISK</code> if the default disk is unsuitable.</p>
+        </article>
+        <article>
+          <h3>Sign a preset from your app</h3>
+          <pre tabindex="0"><code>use laravel_image::{preset_url, Transform};
+
+let card = preset_url(
+    &quot;photos/hero.jpg&quot;,
+    &quot;card&quot;,
+    &amp;Transform::new(),
+)?;</code></pre>
+          <p>Use the returned URL as an image <code>src</code>. Add an expiry for time-limited access, or use the width and DPR helpers to generate signed <code>srcset</code> values.</p>
+          <p>Set <code>IMAGE_PRESETS_ONLY=true</code> to restrict the route to named presets. Expiry stays optional.</p>
+        </article>
+      </div>
+      <p>The route caches derivatives and can return <code>304 Not Modified</code> for matching ETags. With <code>fm=auto</code>, it negotiates the format from the request’s <code>Accept</code> header. Configure your CDN to honor <code>Vary: Accept</code>.</p>
+    </section>
+
+    <section id="reference" aria-labelledby="reference-title">
+      <h2 id="reference-title">Transform and deployment reference</h2>
+      <div class="table" tabindex="0" role="region" aria-label="Signed URL parameter groups">
+        <table>
+          <thead><tr><th scope="col">Task</th><th scope="col">Signed URL parameters</th></tr></thead>
+          <tbody>
+            <tr><td>Resize and crop</td><td><code>w</code>, <code>h</code>, <code>dpr</code>, <code>fit</code>, <code>pos</code>, <code>crop</code></td></tr>
+            <tr><td>Adjust and filter</td><td><code>sharpen</code>, <code>contrast</code>, <code>brightness</code>, <code>filter</code></td></tr>
+            <tr><td>Choose format and quality</td><td><code>fm</code>, <code>q</code>, <code>icc</code>, <code>anim</code></td></tr>
+            <tr><td>Select, expire, and sign</td><td><code>p</code>, <code>exp</code>, <code>s</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Outputs strip EXIF and GPS data. When preserving a non-sRGB ICC profile, automatic negotiation can serve WebP to retain that profile. Use <code>anim=first</code> when you want a still frame from an animated GIF or WebP.</p>
+      <p>Use <code>laravel image:clear</code> to clear cached derivatives. See the repository for the <a href="https://github.com/solutionforest/laravel-image-rust#query-parameter-reference-shared-rust--go-spec">full query parameter reference</a>, <a href="https://github.com/solutionforest/laravel-image-rust#configuration">configuration defaults</a>, and <a href="https://github.com/solutionforest/laravel-image-rust#performance">benchmark results</a>.</p>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap bar">
+      <p>Solution Forest · MIT license</p>
+      <nav aria-label="Related projects">
+        <a href="https://solutionforest.github.io/laravel-image-go/">Laravel Image for Go</a>
+        <a href="https://github.com/solutionforest/laravel-image-rust/blob/main/LICENSE">License</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

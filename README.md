@@ -10,6 +10,10 @@
 
 Crop, resize, sharpen, adjust contrast, and apply filters through either a fluent **Laravel PHP 13 `Illuminate\Image`-parity API** or a **signed HTTP transformation route** (`GET /img/{*path}`) whose canonical URL grammar and HMAC-SHA256 signatures match its Go sibling [`solutionforest/laravel-image-go`](https://github.com/solutionforest/laravel-image-go) byte-for-byte.
 
+[![Copper sandstone cliffs frame a turquoise river at sunset](docs/assets/social.jpg)](https://solutionforest.github.io/laravel-image-rust/)
+
+[Documentation](https://solutionforest.github.io/laravel-image-rust/) · [Quick start](https://solutionforest.github.io/laravel-image-rust/#quick-start) · [Signed image URLs](https://solutionforest.github.io/laravel-image-rust/#signed-urls)
+
 > **Table of Contents**
 > [Highlights](#highlights) · [Why This Library?](#why-this-library) · [Quick Start](#quick-start) · [Fluent API](#fluent-manipulation-api) · [Dynamic Signed URLs](#dynamic-on-the-fly-signed-urls) · [Performance](#performance) · [Configuration](#configuration) · [Extensibility](#custom-drivers--transformations) · [Quality & Testing](#quality--testing)
 

@@ -10,6 +10,7 @@ repository = "https://github.com/solutionforest/laravel-image-rust"
 readme = "README.md"
 keywords = ["laravel", "image", "resize", "filters", "dynamic"]
 categories = ["multimedia::images", "web-programming"]
+exclude = ["docs/"]
 
 [lib]
 name = "laravel_image"

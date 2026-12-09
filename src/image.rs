@@ -345,7 +345,30 @@ impl Image {
         limit: u64,
         target: Option<(u32, u32)>,
     ) -> Result<Self, Error> {
-        let driver: Arc<dyn ImageDriver> = Arc::new(PureRustDriver);
+        Self::from_bytes_with_limit_and_hint_and_driver(
+            bytes,
+            limit,
+            target,
+            Arc::new(PureRustDriver),
+        )
+    }
+
+    /// Decodes an image from raw bytes using `driver`, hinting the size its pixels will be resized
+    /// to.
+    ///
+    /// This is [`Image::from_bytes_with_limit_and_hint`] with an explicit driver, used by the
+    /// signed route (`IMAGE_DRIVER`) and the fluent storage/URL helpers so the selected driver
+    /// (pure or libvips) reaches the whole pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TooLarge`], [`Error::UnsupportedFormat`], or [`Error::Decode`].
+    pub fn from_bytes_with_limit_and_hint_and_driver(
+        bytes: &[u8],
+        limit: u64,
+        target: Option<(u32, u32)>,
+        driver: Arc<dyn ImageDriver>,
+    ) -> Result<Self, Error> {
         let decoded = driver.decode_with_hint(bytes, limit, target)?;
         Ok(Self {
             rgba: decoded.rgba,
@@ -412,7 +435,11 @@ impl Image {
     pub async fn from_storage(path: &str, disk: Option<&str>) -> laravel::Result<Self> {
         let disk_handle = crate::route::resolve_disk(disk)?;
         let bytes = disk_handle.get(path).await?;
-        Ok(Self::from_bytes(&bytes)?)
+        Ok(Self::from_bytes_with_driver(
+            &bytes,
+            max_pixels(),
+            crate::configured_driver()?,
+        )?)
     }
 
     /// Fetches and decodes an image from a remote URL with the default SSRF policy.
@@ -437,7 +464,7 @@ impl Image {
     /// Same as [`Image::from_url`].
     pub async fn from_url_with(url: &str, options: &RemoteSource) -> Result<Self, Error> {
         let bytes = crate::remote::fetch(url, options).await?;
-        Self::from_bytes(&bytes)
+        Self::from_bytes_with_driver(&bytes, max_pixels(), crate::configured_driver()?)
     }
 
     /// Replaces the encoding driver used by this image (similar to Laravel's `->using('vips')`).

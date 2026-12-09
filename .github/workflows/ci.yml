@@ -37,7 +37,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      # The native `vips` feature is linted by its own job; never `--all-features` here so the
+      # default jobs stay free of C dependencies.
+      - run: cargo clippy --all-targets --features webp-lossy -- -D warnings
 
   test:
     name: Test (${{ matrix.os }}, Rust ${{ matrix.toolchain }})
@@ -47,13 +49,13 @@ jobs:
         include:
           - os: ubuntu-latest
             toolchain: "1.99"
-            all_features: true
+            extra_features: "webp-lossy"
           - os: ubuntu-latest
             toolchain: stable
-            all_features: false
+            extra_features: ""
           - os: macos-latest
             toolchain: stable
-            all_features: false
+            extra_features: ""
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -63,8 +65,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-targets
       - run: cargo test --doc
-      - if: matrix.all_features
-        run: cargo test --all-targets --all-features
+      - if: matrix.extra_features != ''
+        run: cargo test --all-targets --features ${{ matrix.extra_features }}
+
+  vips:
+    name: libvips (native, opt-in)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install libvips
+        run: sudo apt-get update && sudo apt-get install -y libvips-dev
+      - uses: dtolnay/rust-toolchain@1.99
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --features vips -- -D warnings
+      - run: cargo test --all-targets --features vips
+      - run: cargo test --doc --features vips
 
   doc:
     name: Rustdoc

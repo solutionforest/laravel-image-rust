@@ -2,6 +2,8 @@
 
 use std::fmt;
 use std::io::Cursor;
+use std::str::FromStr;
+use std::sync::Arc;
 
 use image::codecs::avif::AvifEncoder;
 use image::codecs::bmp::BmpEncoder;
@@ -103,6 +105,83 @@ pub trait ImageDriver: fmt::Debug + Send + Sync {
         let _ = icc;
         self.encode(image, format, quality)
     }
+}
+
+/// Which [`ImageDriver`] implementation the application should use (`IMAGE_DRIVER`).
+///
+/// The default is [`DriverKind::Pure`], which has no native C dependencies. [`DriverKind::Vips`]
+/// requires the crate to be compiled with the `vips` feature and the libvips system library to be
+/// installed; selecting it in a build without that feature fails at boot instead of silently
+/// falling back to the pure driver.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DriverKind {
+    /// The default pure-Rust driver ([`PureRustDriver`]).
+    #[default]
+    Pure,
+    /// The optional libvips driver (`--features vips`).
+    Vips,
+}
+
+impl DriverKind {
+    /// Parses an `IMAGE_DRIVER` value (`pure` or `vips`, case-insensitive).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidParameter`] for any other value.
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "pure" => Ok(Self::Pure),
+            "vips" => Ok(Self::Vips),
+            other => Err(Error::InvalidParameter(format!(
+                "IMAGE_DRIVER must be `pure` or `vips`, not `{other}`"
+            ))),
+        }
+    }
+
+    /// Builds the driver for this kind, initialising libvips once when selected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] when [`DriverKind::Vips`] is selected but the crate was not
+    /// built with the `vips` feature, or [`Error::DriverUnavailable`] when libvips is missing, too
+    /// old, or fails to initialise.
+    pub fn build(self) -> Result<Arc<dyn ImageDriver>, Error> {
+        match self {
+            Self::Pure => Ok(Arc::new(PureRustDriver)),
+            Self::Vips => build_vips(),
+        }
+    }
+}
+
+impl FromStr for DriverKind {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for DriverKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Pure => "pure",
+            Self::Vips => "vips",
+        })
+    }
+}
+
+#[cfg(feature = "vips")]
+fn build_vips() -> Result<Arc<dyn ImageDriver>, Error> {
+    let driver = crate::vips::VipsDriver::shared()?;
+    let erased: Arc<dyn ImageDriver> = driver;
+    Ok(erased)
+}
+
+#[cfg(not(feature = "vips"))]
+fn build_vips() -> Result<Arc<dyn ImageDriver>, Error> {
+    Err(Error::InvalidConfig(
+        "IMAGE_DRIVER=vips requires rebuilding with `--features vips`",
+    ))
 }
 
 /// Default pure-Rust image driver (MIT/Apache-2.0 codecs, `#![forbid(unsafe_code)]`).
@@ -329,7 +408,7 @@ impl ImageDriver for PureRustDriver {
 
 /// Scale factor (1, 2, 4, or 8) for JPEG shrink-on-load, or `None` when the requested target is
 /// not at least half the source in both axes.
-fn scale_factor(src_w: u32, src_h: u32, target_w: u32, target_h: u32) -> Option<u32> {
+pub(crate) fn scale_factor(src_w: u32, src_h: u32, target_w: u32, target_h: u32) -> Option<u32> {
     let fx = src_w.checked_div(target_w).unwrap_or(8);
     let fy = src_h.checked_div(target_h).unwrap_or(8);
     let ratio = fx.min(fy);
@@ -392,7 +471,7 @@ fn decode_jpeg_scaled(
 }
 
 /// Reads `IMAGE_AVIF_SPEED` (0..=10), defaulting to 8.
-fn avif_speed() -> u8 {
+pub(crate) fn avif_speed() -> u8 {
     std::env::var("IMAGE_AVIF_SPEED")
         .ok()
         .and_then(|v| v.trim().parse::<u8>().ok())

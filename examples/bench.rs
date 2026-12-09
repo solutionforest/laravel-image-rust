@@ -231,6 +231,9 @@ fn main() {
         black_box(bytes.len());
     });
 
+    #[cfg(feature = "vips")]
+    bench_vips(&source);
+
     println!();
     println!("Same-language comparison (decode + cover 400x400 -> JPEG q82):");
     let baseline_ms = measure("plain image crate (imageops)", 30, || {
@@ -244,4 +247,75 @@ fn main() {
         "this crate hinted (shrink-on-load) {hinted_jpeg_ms:.2} ms -> {:.2}x faster than image crate",
         baseline_ms / hinted_jpeg_ms
     );
+}
+
+/// Optional libvips driver rows (`cargo run --release --example bench --features vips`).
+#[cfg(feature = "vips")]
+fn bench_vips(source: &[u8]) {
+    use std::sync::Arc;
+
+    use laravel_image::{Image as VipsImageSource, ImageDriver, VipsDriver};
+
+    let driver: Arc<dyn ImageDriver> = VipsDriver::shared().expect("initialise libvips");
+    println!();
+    println!("libvips driver (IMAGE_DRIVER=vips, features = [\"vips\"]):");
+
+    measure("vips decode only", 40, || {
+        let image = VipsImageSource::from_bytes_with_limit_and_hint_and_driver(
+            black_box(source),
+            u64::MAX,
+            None,
+            Arc::clone(&driver),
+        )
+        .expect("vips decode");
+        black_box(image.dimensions());
+    });
+
+    measure("vips cover 400x400 -> JPEG q82", 40, || {
+        let bytes = VipsImageSource::from_bytes_with_limit_and_hint_and_driver(
+            black_box(source),
+            u64::MAX,
+            Some((400, 400)),
+            Arc::clone(&driver),
+        )
+        .expect("vips decode")
+        .cover(400, 400)
+        .to_jpg()
+        .quality(82)
+        .to_bytes()
+        .expect("vips jpeg");
+        black_box(bytes.len());
+    });
+
+    measure("vips cover 400x400 -> WebP q82", 20, || {
+        let bytes = VipsImageSource::from_bytes_with_limit_and_hint_and_driver(
+            black_box(source),
+            u64::MAX,
+            Some((400, 400)),
+            Arc::clone(&driver),
+        )
+        .expect("vips decode")
+        .cover(400, 400)
+        .to_webp()
+        .quality(82)
+        .to_bytes()
+        .expect("vips webp");
+        black_box(bytes.len());
+    });
+
+    measure("vips cover 400x400 -> AVIF q82", 5, || {
+        let bytes = VipsImageSource::from_bytes_with_limit_and_hint_and_driver(
+            black_box(source),
+            u64::MAX,
+            Some((400, 400)),
+            Arc::clone(&driver),
+        )
+        .expect("vips decode")
+        .cover(400, 400)
+        .to_avif()
+        .quality(82)
+        .to_bytes()
+        .expect("vips avif");
+        black_box(bytes.len());
+    });
 }

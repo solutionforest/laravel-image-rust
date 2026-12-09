@@ -4,7 +4,7 @@
 [![Security & Licenses](https://github.com/solutionforest/laravel-image-rust/actions/workflows/security.yml/badge.svg)](https://github.com/solutionforest/laravel-image-rust/actions/workflows/security.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![MSRV: 1.99](https://img.shields.io/badge/MSRV-1.99-orange.svg)](Cargo.toml)
-[![Unsafe: Forbidden](https://img.shields.io/badge/unsafe-forbid-brightgreen.svg)](Cargo.toml)
+[![Unsafe: Forbidden (default build)](https://img.shields.io/badge/unsafe-forbid-brightgreen.svg)](Cargo.toml)
 
 **Dynamic, on-the-fly image manipulation for [Laravel Rust](https://laravel.com/rust).**
 
@@ -15,7 +15,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 [Documentation](https://solutionforest.github.io/laravel-image-rust/) · [Quick start](https://solutionforest.github.io/laravel-image-rust/#quick-start) · [Signed image URLs](https://solutionforest.github.io/laravel-image-rust/#signed-urls)
 
 > **Table of Contents**
-> [Highlights](#highlights) · [Why This Library?](#why-this-library) · [Quick Start](#quick-start) · [Fluent API](#fluent-manipulation-api) · [Dynamic Signed URLs](#dynamic-on-the-fly-signed-urls) · [Performance](#performance) · [Configuration](#configuration) · [Extensibility](#custom-drivers--transformations) · [Quality & Testing](#quality--testing)
+> [Highlights](#highlights) · [Why This Library?](#why-this-library) · [Quick Start](#quick-start) · [Fluent API](#fluent-manipulation-api) · [Dynamic Signed URLs](#dynamic-on-the-fly-signed-urls) · [Image Drivers](#image-drivers) · [Performance](#performance) · [Configuration](#configuration) · [Custom Drivers](#writing-your-own-driver) · [Quality & Testing](#quality--testing)
 
 ---
 
@@ -55,6 +55,8 @@ Neither official `laravel-rust` (v0.2) nor `go.laravel.com` (v0.2) ships a first
 solutionforest-laravel-image = { git = "https://github.com/solutionforest/laravel-image-rust" }
 ```
 
+> **Optional libvips driver:** add `features = ["vips"]` and set `IMAGE_DRIVER=vips` for faster cold thumbnails and AVIF. See [Image Drivers](#image-drivers).
+>
 > **Optional lossy WebP encoding:** enable `--features webp-lossy` (uses BSD-3-Clause `libwebp`, requires a C compiler). Default pure-Rust WebP uses lossless encoding, and AVIF encoding is built in via pure-Rust `ravif`.
 
 ### 2. Register `ImageServiceProvider`
@@ -284,9 +286,135 @@ All settings load automatically from environment variables via Laravel Rust's `S
 
 ---
 
-## Custom Drivers & Transformations
+## Image Drivers
 
-Swap in a custom codec backend by implementing `ImageDriver`, or hook custom pixel algorithms via `Transformation`:
+Every decode and encode goes through an `ImageDriver`. Two drivers ship with the crate; you can also plug in your own.
+
+| Driver | Enable | Native deps | Best for |
+| --- | --- | --- | --- |
+| `PureRustDriver` (**default**) | nothing (`IMAGE_DRIVER=pure`) | none, `#![forbid(unsafe_code)]` | portable static binaries, scratch/distroless images, cross-compiling |
+| `VipsDriver` (built-in, optional) | `--features vips` **and** `IMAGE_DRIVER=vips` | system libvips ≥ 8.15 (LGPL-2.1, dynamically linked) | cold-path throughput: ~1.35× faster JPEG thumbnails, ~2× faster AVIF |
+
+Both drivers produce the same signed URLs, the same cache keys and the same behaviour (pixel limits, EXIF orientation, ICC handling, metadata stripping, animation rules, error codes), so you can switch per environment without changing any links. A shared conformance suite (`tests/conformance.rs`) runs against both drivers and requires PSNR ≥ 35 dB between them.
+
+### Using the built-in libvips driver
+
+**1. Install libvips ≥ 8.15** (the version is checked at boot):
+
+```sh
+# Debian / Ubuntu
+sudo apt-get install -y libvips-dev
+
+# macOS (Homebrew)
+brew install vips
+
+# Alpine / Docker (build stage)
+apk add --no-cache vips-dev build-base pkgconf
+# Alpine / Docker (runtime stage)
+apk add --no-cache vips vips-heif   # vips-heif adds AVIF encoding via libheif
+```
+
+**2. Compile with the `vips` feature:**
+
+```toml
+[dependencies]
+solutionforest-laravel-image = { git = "https://github.com/solutionforest/laravel-image-rust", features = ["vips"] }
+```
+
+or `cargo build --release --features vips`.
+
+**3. Select it at runtime:**
+
+```sh
+IMAGE_DRIVER=vips   # default is `pure`
+```
+
+That is all the signed `/img` route needs. `ImageServiceProvider` builds the driver once at boot (initialising and version-checking libvips), and the route, `Image::from_storage` and `Image::from_url` all use it. If `IMAGE_DRIVER=vips` is set in a build **without** `--features vips`, or libvips is missing or too old, boot fails with a clear error (for example "rebuild with `--features vips`"). It never silently falls back to the pure driver.
+
+**4. Use it from code (optional).** The fluent API takes any driver explicitly:
+
+```rust
+use std::sync::Arc;
+use laravel_image::{DriverKind, Fit, Image, ImageDriver};
+
+// Same rules as IMAGE_DRIVER: errors if the feature is off or libvips is unusable.
+let driver: Arc<dyn ImageDriver> = DriverKind::Vips.build()?;
+
+// Decode with libvips, resize/filter in the shared pipeline, encode with libvips.
+let thumb = Image::from_bytes_with_driver(&bytes, 40_000_000, Arc::clone(&driver))?
+    .cover(400, 400)
+    .sharpen(10)
+    .to_jpeg()
+    .quality(82)
+    .to_bytes()?;
+
+// Fastest path: hint the target size so libvips can shrink-on-load (JPEG DCT scaling).
+let hinted = Image::from_bytes_with_limit_and_hint_and_driver(
+    &bytes, 40_000_000, Some((400, 400)), Arc::clone(&driver),
+)?
+.cover(400, 400)
+.to_bytes()?;
+
+// Switch only the encoder of an existing image (like Laravel PHP's `->using('vips')`).
+let avif = Image::from_path("hero.png")?.with_driver(driver).encode(laravel_image::Format::Avif, 60)?;
+```
+
+With the feature enabled you can also use `laravel_image::VipsDriver::shared()` directly. It returns the process-wide `Arc<VipsDriver>`, because libvips may only be initialised once per process. Inside a Laravel app, `config.resolve_driver()` on `ImageConfig` returns whichever driver `IMAGE_DRIVER` selected.
+
+**What it does.** Decoding uses libvips shrink-on-load (JPEG DCT `shrink=`), which is where most cold-path time goes. Encoding uses libvips savers (libjpeg-turbo, libwebp, and libheif for AVIF) with the ICC profile attached. Resize and filters stay in the shared Rust pipeline. GIF/BMP encoding and BMP decoding are delegated to the pure driver. AVIF falls back to the pure encoder when the system libvips has no libheif AV1 encoder.
+
+**Security.** libvips is opt-in because it is a large C library that parses untrusted input. The driver:
+- only calls the loaders for supported formats (JPEG, PNG, WebP, GIF, HEIF/AVIF, BMP), after sniffing the bytes;
+- blocks untrusted loaders (SVG, PDF, ImageMagick, TIFF, RAW, FITS, …) with `vips_block_untrusted_set(TRUE)`;
+- disables the operation cache (`vips_cache_set_max(0)`);
+- runs libvips single-threaded per operation, because the crate's CPU semaphore already bounds parallelism.
+
+All `unsafe` lives in `src/vips.rs`, with a `SAFETY:` note on each block. The default build still forbids `unsafe` crate-wide.
+
+**Licensing.** The `libvips` Rust bindings are MIT. The native **libvips** library is **LGPL-2.1** and is dynamically linked by your process; it is not compiled into this crate, which stays MIT.
+
+**When to choose it.** Pick `vips` when cold-path throughput matters (many unique derivatives, AVIF-heavy traffic, no CDN in front) and you can ship a native library. Keep the default pure driver for portable, dependency-free binaries. Warm requests come from the cache with either driver, so they perform the same.
+
+### Writing your own driver
+
+Implement `ImageDriver` to plug in another codec backend (for example a hardware encoder or a different JPEG library). Only `dimensions`, `decode` and `encode` are required. Override `decode_with_hint` to shrink-on-load, and `encode_with_icc` to keep colour profiles. Delegate anything you don't handle to `PureRustDriver`:
+
+```rust
+use std::sync::Arc;
+use image::RgbaImage;
+use laravel_image::{DecodedImage, Error, Format, Image, ImageDriver, PureRustDriver};
+
+#[derive(Debug)]
+struct MyDriver;
+
+impl ImageDriver for MyDriver {
+    fn dimensions(&self, bytes: &[u8]) -> Result<(u32, u32), Error> {
+        PureRustDriver.dimensions(bytes)
+    }
+
+    fn decode(&self, bytes: &[u8], max_pixels: u64) -> Result<DecodedImage, Error> {
+        // Must reject sources above `max_pixels` before allocating, and apply EXIF orientation.
+        PureRustDriver.decode(bytes, max_pixels)
+    }
+
+    fn encode(&self, image: &RgbaImage, format: Format, quality: u8) -> Result<Vec<u8>, Error> {
+        match format {
+            Format::Jpeg => my_fast_jpeg::encode(image, quality), // your codec here
+            other => PureRustDriver.encode(image, other, quality),
+        }
+    }
+}
+
+let driver: Arc<dyn ImageDriver> = Arc::new(MyDriver);
+let image = Image::from_bytes_with_driver(&bytes, 40_000_000, Arc::clone(&driver))?;
+// or switch an existing image: image.with_driver(driver)
+```
+
+> `IMAGE_DRIVER` only selects the built-in drivers (`pure` / `vips`). A custom driver is used through the fluent API (`from_bytes_with_driver`, `with_driver`). Keep the same pixel-limit, orientation and metadata rules as the built-in drivers so derivatives stay consistent.
+
+### Custom transformations
+
+Hook custom pixel algorithms into any chain via `Transformation`. These run in the shared pipeline, so they work with every driver:
 
 ```rust
 use laravel_image::{Error, Image, Transformation};
@@ -306,50 +434,6 @@ impl Transformation for RedTint {
 let tinted = img.transform(&RedTint)?;
 ```
 
-> **`libvips` is an optional, off-by-default driver.** The default build has no C dependencies.
-> The `vips` Cargo feature compiles in the MIT `libvips` bindings and an optional native driver
-> that is selected with `IMAGE_DRIVER=vips`.
->
-> **Install** (`libvips` **≥ 8.15**, checked at boot):
->
-> ```sh
-> # Debian / Ubuntu
-> sudo apt-get install -y libvips-dev
->
-> # macOS (Homebrew)
-> brew install vips
->
-> # Alpine / Docker
-> apk add --no-cache vips-dev build-base
-> ```
->
-> ```sh
-> cargo build --release --features vips
-> IMAGE_DRIVER=vips   # default is `pure`
-> ```
->
-> `IMAGE_DRIVER=vips` in a build **without** `--features vips` fails at boot with a clear
-> "rebuild with `--features vips`" error; it never silently falls back to the pure driver.
->
-> **What it does (Level 1, drop-in).** Decodes with libvips shrink-on-load (JPEG DCT `shrink=`),
-> and encodes through libvips savers (libjpeg-turbo, libwebp, libheif for AVIF). Resize and filters
-> stay in the shared pipeline, and behaviour is unchanged: pre-decode pixel limits, EXIF
-> auto-orientation, ICC kept unless `icc=strip`, EXIF/XMP/GPS stripping, animation semantics, and
-> error mapping. AVIF falls back to the pure encoder when the system libvips was built without
-> libheif.
->
-> **Security.** Only the supported loaders (JPEG, PNG, WebP, GIF, HEIF/AVIF, BMP) are reachable;
-> untrusted loaders (SVG, PDF, ImageMagick, TIFF, RAW, FITS, …) are blocked with
-> `vips_block_untrusted_set(TRUE)`, the operation cache is disabled (`vips_cache_set_max(0)`), and
-> libvips runs single-threaded per operation because the crate's CPU semaphore already bounds
-> parallelism.
->
-> **Licensing.** The `libvips` Rust bindings are MIT. The native **libvips** library is **LGPL-2.1**
-> and is dynamically linked by the process; it is not compiled into this crate, which stays MIT.
->
-> **When to choose it.** Use `IMAGE_DRIVER=vips` when cold-path throughput matters and you can
-> ship a native library; keep the default pure driver for portable, dependency-free binaries.
-
 ---
 
 ## Performance
@@ -359,6 +443,27 @@ let tinted = img.transform(&RedTint)?;
 ```sh
 cargo run --release --example bench
 ```
+
+### Latest results (December 2026)
+
+Cold cache-miss path for a 6 MP JPEG (3000×2000, 1.79 MiB) on an Apple M3 Max with rustc 1.99.1 `--release`, comparing the default build with `--features vips` + `IMAGE_DRIVER=vips`:
+
+| Scenario | Pure (default) | libvips | Speed-up |
+| --- | :---: | :---: | :---: |
+| Cover 400×400 → JPEG q82 (shrink-on-load) | 25.2 ms | **18.6 ms** (best 18.4 ms) | 1.35× |
+| Cover 400×400 → WebP q82 | 30.1 ms | 28.9 ms | 1.04× |
+| Cover 400×400 → AVIF q82 | 47.3 ms | **23.0 ms** | 2.1× |
+| Decode 6 MP JPEG only (no hint) | 25.8 ms | 28.2 ms | 0.9× |
+| Cache hit, in-memory LRU | 10 µs | same (no driver work) | — |
+
+- **JPEG thumbnails:** libvips meets the ≤ 18 ms cold-cover target in best runs (18.4 ms), within the rig's ±10–20% variance otherwise. The gain comes from libjpeg-turbo shrink-on-load. A full decode without a size hint is no faster than pure Rust.
+- **AVIF:** libheif is about 2× faster than the pure `ravif` encoder at this size.
+- **WebP:** near parity, because without `webp-lossy` both drivers encode lossless WebP.
+- **Warm requests** are served from the derivative cache and never touch a driver.
+
+Reproduce with `cargo run --release --example bench` (pure) and `cargo run --release --example bench --features vips` (adds the libvips rows). The sections below keep the full history and per-change numbers.
+
+### Pure-Rust driver history
 
 **Test rig:** Apple M3 Max (14 cores), macOS 26.3.1, rustc 1.99.1, `--release`. Source: a synthetic 3000×2000 (6.0 MP) JPEG at 1.79 MiB — a typical web hero photo. Re-run on this rig after AHL-700–703; the machine is shared, so expect ±10% run-to-run.
 
@@ -374,17 +479,6 @@ cargo run --release --example bench
 | Cover 400×400 → JPEG q82, ICC-tagged source (profile kept) | — | **29.3 ms** |
 
 ¹ `25.7 ms` is a best-case idle run; under sustained load the same path measures 29–30 ms. The shrink-on-load hint is worth ~5–19% depending on machine state; the ICC row and the plain full-decode path show no measurable cost from the AHL-702 profile handling.
-
-**Optional libvips driver** — same rig and workload, built with `--features vips` and selected with `IMAGE_DRIVER=vips`:
-
-| Scenario | Pure (default) | libvips |
-| --- | :---: | :---: |
-| Decode 6 MP JPEG only | 25.8 ms | 28.2 ms¹ |
-| Cover 400×400 → JPEG q82 (**shrink-on-load**) | 25.2 ms | **18.6 ms** |
-| Cover 400×400 → WebP q82 | 30.1 ms | 28.9 ms |
-| Cover 400×400 → AVIF q82 | 47.3 ms | **23.0 ms** |
-
-¹ libvips' full decode has no advantage (the win is shrink-on-load); its JPEG cover path is ~1.35× faster than pure, and AVIF encode is ~2× faster because libheif is much cheaper than the pure encoder at this size. WebP is near parity because the default build's WebP is lossless. The ≤18 ms cold-cover target is reached in best runs (18.4 ms) and is within the rig's ±10–20% variance otherwise. Reproduce with `cargo run --release --example bench --features vips`.
 
 What changed:
 
@@ -447,7 +541,7 @@ The performance philosophy mirrors `imgproxy`/`imagor`: keep pixel work allocati
 
 This crate enforces strict compile-time and static-analysis guardrails in `Cargo.toml` and GitHub Actions:
 
-- `#![forbid(unsafe_code)]`, `#![forbid(non_ascii_idents)]`, `missing_docs = "deny"`, `unreachable_pub = "deny"`
+- `#![forbid(unsafe_code)]` in the default build (the opt-in `vips` module is the only `unsafe`, with `SAFETY:` notes), `#![forbid(non_ascii_idents)]`, `missing_docs = "deny"`, `unreachable_pub = "deny"`
 - Clippy `all`, `pedantic`, `nursery`, plus panic-free restrictions (`unwrap_used`, `expect_used`, `panic`, `clone_on_ref_ptr`, `str_to_string`) all set to `deny`
 - Zero-warning `rustdoc` + runnable doctests
 - Continuous `cargo-deny` (advisories, permissive license allowlist, bans) and `cargo-audit`
@@ -461,6 +555,10 @@ cargo test --all-targets
 cargo test --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 cargo deny check
+
+# Optional libvips driver (needs libvips >= 8.15 installed)
+cargo clippy --all-targets --features vips -- -D warnings
+cargo test --all-targets --features vips
 ```
 
 ---

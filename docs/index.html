@@ -121,7 +121,9 @@ sudo apt-get install -y libvips-dev
 # macOS
 brew install vips
 # Alpine / Docker
-apk add --no-cache vips-dev build-base</code></pre>
+apk add --no-cache vips-dev build-base pkgconf
+# Alpine runtime (AVIF via libheif)
+apk add --no-cache vips vips-heif</code></pre>
           <pre tabindex="0"><code>cargo build --release --features vips
 IMAGE_DRIVER=vips   # default is `pure`</code></pre>
           <p>Requires libvips <strong>≥ 8.15</strong> (checked at boot). <code>IMAGE_DRIVER=vips</code> in a build without the feature fails at boot instead of silently falling back.</p>
@@ -129,7 +131,25 @@ IMAGE_DRIVER=vips   # default is `pure`</code></pre>
         <article>
           <h3>Safety and licensing</h3>
           <p>Only the supported loaders (JPEG, PNG, WebP, GIF, HEIF/AVIF, BMP) are reachable; untrusted loaders such as SVG, PDF, ImageMagick, and TIFF are blocked, the operation cache is off, and libvips runs single-threaded per operation.</p>
-          <p>The bindings crate is MIT. Native <strong>libvips</strong> is <strong>LGPL-2.1</strong> and is dynamically linked by your process; this crate stays MIT. Roughly 1.35× faster cold JPEG and ~2× faster AVIF than the pure driver.</p>
+          <p>The bindings crate is MIT. Native <strong>libvips</strong> is <strong>LGPL-2.1</strong> and is dynamically linked by your process; this crate stays MIT. </p>
+        </article>
+        <article>
+          <h3>Use it from code</h3>
+          <pre tabindex="0"><code>use std::sync::Arc;
+use laravel_image::{DriverKind, Image, ImageDriver};
+
+let driver: Arc&lt;dyn ImageDriver&gt; = DriverKind::Vips.build()?;
+let thumb = Image::from_bytes_with_limit_and_hint_and_driver(
+    &amp;bytes, 40_000_000, Some((400, 400)), driver,
+)?
+.cover(400, 400)
+.to_jpeg()
+.to_bytes()?;</code></pre>
+          <p>The signed route, <code>from_storage</code>, and <code>from_url</code> pick up <code>IMAGE_DRIVER</code> automatically. Implement <code>ImageDriver</code> to plug in your own codec backend and pass it to <code>from_bytes_with_driver</code> or <code>with_driver</code>.</p>
+        </article>
+        <article>
+          <h3>Performance</h3>
+          <p>Cold 6 MP JPEG source, M3 Max: cover 400×400 → JPEG <strong>18.6 ms</strong> (pure 25.2 ms, 1.35× faster); → AVIF <strong>23.0 ms</strong> (pure 47.3 ms, about 2× faster); → WebP 28.9 ms (pure 30.1 ms). Warm requests come from the cache with either driver.</p>
         </article>
       </div>
     </section>

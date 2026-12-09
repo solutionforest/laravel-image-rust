@@ -721,6 +721,7 @@ async fn animated_webp_passthrough_filters_metadata_and_resize_falls_back_to_gif
 fn srgb_icc() -> Vec<u8> {
     let text = b"sRGB IEC61966-2.1";
     let mut out = vec![0u8; 128];
+    out[16..20].copy_from_slice(b"RGB "); // data colour space signature
     out.extend_from_slice(&1u32.to_be_bytes());
     out.extend_from_slice(b"desc");
     out.extend_from_slice(&144u32.to_be_bytes());
@@ -1000,4 +1001,32 @@ async fn gif_passthrough_strips_xmp_application_extension_and_fails_closed() {
 
     // A truncated GIF cannot be walked to its trailer, so pass-through fails closed.
     app.get(&identity_url.1).await.assert_status(422);
+}
+
+#[tokio::test]
+async fn cmyk_source_negotiates_avif_for_fm_auto() {
+    let app = test_app(false).await;
+    let source = include_bytes!("fixtures/cmyk.jpg").to_vec();
+    let auto_url = app
+        .scope(async move || {
+            let _fake = storage::fake("local");
+            storage::disk("local")
+                .expect("local disk")
+                .put("photos/cmyk.jpg", Bytes::from(source))
+                .await
+                .expect("put CMYK jpeg");
+            url("photos/cmyk.jpg", &Transform::new().width(32).auto_format()).expect("auto url")
+        })
+        .await;
+
+    let res = app
+        .get(&auto_url)
+        .header("accept", "image/avif,image/webp,*/*")
+        .await;
+    res.assert_ok();
+    assert_eq!(
+        res.header("content-type"),
+        Some("image/avif"),
+        "a CMYK profile is stripped on decode, so fm=auto must negotiate AVIF"
+    );
 }

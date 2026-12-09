@@ -228,7 +228,7 @@ impl ImageDriver for PureRustDriver {
             });
         }
         let orientation = decoder.orientation().ok();
-        let icc_profile = decoder.icc_profile().ok().flatten();
+        let icc_profile = crate::icc::rgb_profile(decoder.icc_profile().ok().flatten());
         let mut dynamic =
             DynamicImage::from_decoder(decoder).map_err(|e| Error::Decode(e.to_string()))?;
         if let Some(orientation) = orientation {
@@ -277,7 +277,7 @@ impl ImageDriver for PureRustDriver {
             });
         }
         let orientation = header.orientation().ok();
-        let icc_profile = header.icc_profile().ok().flatten();
+        let icc_profile = crate::icc::rgb_profile(header.icc_profile().ok().flatten());
         drop(header);
 
         // EXIF orientations 5-8 rotate a quarter turn after decode, so the target (expressed in

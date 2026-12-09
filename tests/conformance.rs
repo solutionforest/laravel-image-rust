@@ -422,3 +422,36 @@ fn jpeg_shrink_hint_matches_pure_and_respects_exif_orientation() {
     let score = psnr(&expected.rgba, &actual.rgba);
     assert!(score >= MIN_PSNR, "hinted oriented PSNR {score:.2}");
 }
+
+#[test]
+fn cmyk_profile_is_dropped_by_both_drivers() {
+    let source = include_bytes!("fixtures/cmyk.jpg");
+    let (pure, vips) = drivers();
+
+    let cases: [(&str, &Arc<dyn ImageDriver>); 2] = [("pure", &pure), ("vips", &vips)];
+    for (name, driver) in cases {
+        let decoded = driver
+            .decode(source, 10_000_000)
+            .unwrap_or_else(|error| panic!("{name} decode CMYK JPEG: {error}"));
+        assert_eq!(decoded.rgba.dimensions(), (64, 48));
+        assert!(
+            decoded.icc_profile.is_none(),
+            "{name} driver must drop the CMYK ICC profile on decode"
+        );
+
+        for format in [Format::Jpeg, Format::Png, Format::Webp] {
+            let out = driver
+                .encode_with_icc(&decoded.rgba, format, 85, decoded.icc_profile.as_deref())
+                .expect("encode RGB pixels");
+            assert!(
+                raw_icc(&out).is_none(),
+                "{name} {format:?} output must not embed an ICC profile"
+            );
+            let pixels = decode_rgba(&out);
+            assert!(
+                psnr(&decoded.rgba, &pixels) >= MIN_PSNR,
+                "{name} {format:?} output should keep the RGB pixels intact"
+            );
+        }
+    }
+}

@@ -30,7 +30,7 @@ fast_image_resize = { version = "6.2", features = ["image", "rayon"] }
 hmac = "0.13"
 jpeg-decoder = "0.3"
 image = { version = "0.25.10", default-features = false, features = ["rayon", "jpeg", "png", "gif", "webp", "avif", "bmp"] }
-laravel = { package = "laravel-rust", version = "0.2", default-features = false }
+laravel = { package = "laravel-rust", version = "0.3", default-features = false }
 rayon = "1.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

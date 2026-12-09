@@ -19,7 +19,7 @@ use crate::transform::{AnimationMode, Transform, normalize_path, sign, valid_pre
 use crate::{Error, ImageConfig};
 
 /// Maximum source file size read by the dynamic HTTP route (64 MiB).
-const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// An encoded image HTTP response with `Content-Type`, `Content-Length`, `ETag`, `Cache-Control`,
 /// `Vary`, and `X-Content-Type-Options: nosniff`.
@@ -320,10 +320,10 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         &presets,
         config.presets_only,
     )?;
-    let key = signing_key(&config)?;
+    let keys = verification_keys(&config)?;
     if !signature
         .as_deref()
-        .is_some_and(|sig| verify(&key, &path, &transform, sig))
+        .is_some_and(|sig| keys.iter().any(|key| verify(key, &path, &transform, sig)))
     {
         return Err(Error::InvalidSignature.into());
     }
@@ -823,6 +823,33 @@ fn signing_key(config: &ImageConfig) -> Result<String, Error> {
         .ok_or(Error::InvalidConfig(
             "set IMAGE_SIGN_KEY or APP_KEY to sign image URLs",
         ))
+}
+
+/// Keys that may verify an incoming `s=` signature: the current signing key plus the framework's
+/// previous `APP_KEY` values, so links signed before a key rotation keep working. New URLs are
+/// always signed with the current key only (see [`signing_key`]).
+///
+/// A separate `IMAGE_SIGN_KEY` signs and verifies in its own keyspace, so `APP_PREVIOUS_KEYS`
+/// does not apply to it.
+fn verification_keys(config: &ImageConfig) -> Result<Vec<String>, Error> {
+    if let Some(key) = config.sign_key.clone().filter(|k| !k.is_empty()) {
+        return Ok(vec![key]);
+    }
+
+    let app = &laravel::config().app;
+    let mut keys: Vec<String> = app
+        .key
+        .clone()
+        .filter(|k| !k.is_empty())
+        .into_iter()
+        .collect();
+    keys.extend(app.previous_keys.iter().filter(|k| !k.is_empty()).cloned());
+    if keys.is_empty() {
+        return Err(Error::InvalidConfig(
+            "set IMAGE_SIGN_KEY or APP_KEY to sign image URLs",
+        ));
+    }
+    Ok(keys)
 }
 
 fn cache_hash(

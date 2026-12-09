@@ -167,14 +167,16 @@ impl ImageDriver for VipsDriver {
         let factor = scale_factor(stored_w, stored_h, target_w, target_h).unwrap_or(1);
         let shrink = i32::try_from(factor).unwrap_or(1);
 
-        let options = ops::JpegloadBufferOptions {
-            shrink,
-            autorotate: true,
-            ..ops::JpegloadBufferOptions::default()
-        };
-        let image = ops::jpegload_buffer_with_opts(bytes, &options)
+        // `ops::jpegload_buffer_with_opts` must not be used: the generated binding passes the
+        // loader's output-only `flags` argument as an input, and libvips then writes through a
+        // null pointer (SIGSEGV). An option string sets only `shrink`. The bytes were already
+        // sniffed as JPEG above and untrusted loaders are blocked, so libvips selects
+        // `jpegload_buffer`; orientation is applied by `autorot`, as in the full decode path.
+        let image = VipsImage::new_from_buffer(bytes, &format!("[shrink={shrink}]"))
             .map_err(|error| vips_decode_error("jpegload_buffer", &error))?;
-        let rgba = to_rgba(&image)?;
+        let oriented =
+            ops::autorot(&image).map_err(|error| vips_decode_error("autorot", &error))?;
+        let rgba = to_rgba(&oriented)?;
         Ok(DecodedImage {
             rgba,
             format: Format::Jpeg,
@@ -447,9 +449,24 @@ impl ProfileFile {
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("laravel-image-{}-{unique}.icc", std::process::id()));
-        match std::fs::write(&path, profile) {
+        // The profile bytes come from the untrusted source image and the name is predictable, so
+        // never follow a pre-planted file or symlink: `create_new` is O_CREAT|O_EXCL.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options
+            .open(&path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, profile));
+        match written {
             Ok(()) => Self { path: Some(path) },
-            Err(_) => Self { path: None },
+            Err(error) => {
+                // Only remove the file if we created it (a pre-existing path yields AlreadyExists).
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    let _ = std::fs::remove_file(&path);
+                }
+                Self { path: None }
+            }
         }
     }
 

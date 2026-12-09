@@ -80,16 +80,6 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --features vips -- -D warnings
-      - name: DIAG
-        run: |
-          sudo apt-get install -y gdb >/dev/null
-          pkg-config --modversion vips; dpkg -l | grep -i heif || true
-          cargo test --features vips --test conformance --no-run
-          BIN=$(ls -t target/debug/deps/conformance-* | grep -v '\.d$' | head -1)
-          for t in $($BIN --list 2>/dev/null | grep ': test' | sed 's/: test//'); do
-            echo "=== $t"; $BIN --exact $t --test-threads=1 >/tmp/o 2>&1; rc=$?; tail -5 /tmp/o; echo "rc=$rc"
-            if [ $rc -ne 0 ]; then gdb -batch -ex run -ex bt --args $BIN --exact $t --test-threads=1 2>&1 | tail -40; fi
-          done
       - run: cargo test --all-targets --features vips
       - run: cargo test --doc --features vips
 

@@ -4,3 +4,13 @@ allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-dbg-in-tests = true
 allow-print-in-tests = true
+
+# libvips loaders with options crash (see src/vips.rs). `allow-invalid` keeps the default build,
+# which has no libvips dependency, from warning about unresolved paths.
+disallowed-methods = [
+    { path = "libvips::ops::jpegload_buffer_with_opts", reason = "the generated binding passes the output-only `flags` argument as an input, so libvips writes through a null pointer (SIGSEGV); use `VipsImage::new_from_buffer` with an option string", allow-invalid = true },
+    { path = "libvips::ops::pngload_buffer_with_opts", reason = "the generated binding passes the output-only `flags` argument as an input, so libvips writes through a null pointer (SIGSEGV); use `VipsImage::new_from_buffer` with an option string", allow-invalid = true },
+    { path = "libvips::ops::webpload_buffer_with_opts", reason = "the generated binding passes the output-only `flags` argument as an input, so libvips writes through a null pointer (SIGSEGV); use `VipsImage::new_from_buffer` with an option string", allow-invalid = true },
+    { path = "libvips::ops::gifload_buffer_with_opts", reason = "the generated binding passes the output-only `flags` argument as an input, so libvips writes through a null pointer (SIGSEGV); use `VipsImage::new_from_buffer` with an option string", allow-invalid = true },
+    { path = "libvips::ops::heifload_buffer_with_opts", reason = "the generated binding passes the output-only `flags` argument as an input, so libvips writes through a null pointer (SIGSEGV); use `VipsImage::new_from_buffer` with an option string", allow-invalid = true },
+]

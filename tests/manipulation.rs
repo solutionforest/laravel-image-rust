@@ -29,6 +29,7 @@ fn default_config() -> ImageConfig {
         memory_cache_bytes: 0,
         strip_icc: false,
         max_frames: 200,
+        driver: laravel_image::DriverKind::Pure,
     }
 }
 
@@ -857,4 +858,35 @@ fn shrink_on_load_respects_exif_quarter_turn() {
         "shrink-on-load overshot below the target: {w}x{h}"
     );
     assert!(h > w, "EXIF orientation must still be applied: {w}x{h}");
+}
+
+#[test]
+fn driver_kind_parsing_and_selection() {
+    use laravel_image::DriverKind;
+
+    assert_eq!(DriverKind::parse("pure").unwrap(), DriverKind::Pure);
+    assert_eq!(DriverKind::parse("VIPS").unwrap(), DriverKind::Vips);
+    assert!(DriverKind::parse("magick").is_err());
+    assert_eq!(default_config().driver, DriverKind::Pure);
+    assert!(format!("{:?}", default_config().resolve_driver().unwrap()).contains("PureRustDriver"));
+}
+
+#[test]
+fn vips_driver_requires_the_feature() {
+    let mut config = default_config();
+    config.driver = laravel_image::DriverKind::Vips;
+
+    #[cfg(not(feature = "vips"))]
+    {
+        assert!(matches!(config.validate(), Err(Error::InvalidConfig(_))));
+        assert!(matches!(
+            config.resolve_driver(),
+            Err(Error::InvalidConfig(_))
+        ));
+    }
+    #[cfg(feature = "vips")]
+    {
+        assert!(config.validate().is_ok());
+        assert!(config.resolve_driver().is_ok());
+    }
 }

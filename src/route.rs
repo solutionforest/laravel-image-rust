@@ -574,6 +574,8 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
 
     let transform_clone = transform.clone();
     let decode_target = transform.decode_target();
+    // Build (or fetch the cached) driver once per request; `IMAGE_DRIVER` selects pure vs libvips.
+    let driver = config.resolve_driver()?;
 
     let encoded = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, Error> {
         match job {
@@ -590,8 +592,12 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
                 max_frames,
             ),
             Job::Normal | Job::Passthrough => {
-                let image =
-                    Image::from_bytes_with_limit_and_hint(&raw_bytes, max_pixels, decode_target)?;
+                let image = Image::from_bytes_with_limit_and_hint_and_driver(
+                    &raw_bytes,
+                    max_pixels,
+                    decode_target,
+                    driver,
+                )?;
                 let processed = transform_clone.apply_with_limit(image, max_pixels)?;
                 processed.encode_with_icc(serve_format, output_quality, !strip_icc)
             }

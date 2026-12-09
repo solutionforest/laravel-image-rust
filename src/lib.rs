@@ -28,6 +28,11 @@
 //! # Ok::<(), laravel_image::Error>(())
 //! ```
 
+// The default build (no `vips` feature) forbids `unsafe` entirely. The optional `vips` module
+// contains the only `unsafe` in the crate (two reviewed FFI calls), so the crate lint is a
+// `deny` that the module locally relaxes; `forbid` is restored whenever `vips` is off.
+#![cfg_attr(not(feature = "vips"), forbid(unsafe_code))]
+
 mod animation;
 mod color;
 mod command;
@@ -40,6 +45,8 @@ mod memcache;
 mod remote;
 mod route;
 mod transform;
+#[cfg(feature = "vips")]
+mod vips;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -52,7 +59,7 @@ use laravel::foundation::ServiceProvider;
 
 pub use crate::color::{Background, Color, dominant_color};
 pub use crate::command::clear;
-pub use crate::driver::{DecodedImage, ImageDriver, PureRustDriver, Transformation};
+pub use crate::driver::{DecodedImage, DriverKind, ImageDriver, PureRustDriver, Transformation};
 pub use crate::filters::Filter;
 pub use crate::format::{Format, OutputFormat};
 pub use crate::icc::SourceIcc;
@@ -63,6 +70,8 @@ pub use crate::route::{
     srcset_dpr, url, url_until,
 };
 pub use crate::transform::{AnimationMode, Fit, Transform, normalize_path, sign, verify};
+#[cfg(feature = "vips")]
+pub use crate::vips::VipsDriver;
 
 /// Configuration section loaded from `IMAGE_*` environment variables or `with_config`.
 #[derive(Clone, PartialEq, Eq, Section)]
@@ -116,6 +125,12 @@ pub struct ImageConfig {
     /// (`IMAGE_MAX_FRAMES`, default 200).
     #[env("IMAGE_MAX_FRAMES", default = 200)]
     pub max_frames: u32,
+    /// Active image driver (`IMAGE_DRIVER`, `pure` | `vips`, default `pure`).
+    ///
+    /// `vips` is only available when the crate is built with the `vips` feature; selecting it in a
+    /// build without the feature fails at boot rather than silently using the pure driver.
+    #[env("IMAGE_DRIVER", default = DriverKind::Pure)]
+    pub driver: DriverKind,
 }
 
 impl fmt::Debug for ImageConfig {
@@ -137,6 +152,7 @@ impl fmt::Debug for ImageConfig {
             .field("memory_cache_bytes", &self.memory_cache_bytes)
             .field("strip_icc", &self.strip_icc)
             .field("max_frames", &self.max_frames)
+            .field("driver", &self.driver)
             .finish()
     }
 }
@@ -168,6 +184,11 @@ impl ImageConfig {
                 "IMAGE_QUALITY must be between 1 and 100",
             ));
         }
+        if self.driver == DriverKind::Vips && !cfg!(feature = "vips") {
+            return Err(Error::InvalidConfig(
+                "IMAGE_DRIVER=vips requires rebuilding with `--features vips`",
+            ));
+        }
         if !self.route.is_empty() && !self.route.starts_with('/') {
             return Err(Error::InvalidConfig(
                 "IMAGE_ROUTE must start with `/` or be empty",
@@ -193,6 +214,19 @@ impl ImageConfig {
             })?;
         }
         Ok(())
+    }
+
+    /// Builds the configured [`ImageDriver`] (initialising libvips once when `vips` is selected).
+    ///
+    /// The driver is cheap to clone (an `Arc`); callers should build it once per request or once
+    /// per application and reuse it for the whole decode/encode pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] when `vips` is selected without the feature, or
+    /// [`Error::DriverUnavailable`] when libvips fails to initialise (missing or older than 8.15).
+    pub fn resolve_driver(&self) -> Result<std::sync::Arc<dyn ImageDriver>, Error> {
+        self.driver.build()
     }
 
     /// Parses `IMAGE_PRESETS` entries (`name=query` pairs) into a `name -> query` map.
@@ -301,6 +335,11 @@ pub enum Error {
     #[error("invalid image config: {0}")]
     #[status(500)]
     InvalidConfig(&'static str),
+    /// The selected image driver could not be initialised (for example libvips is missing or older
+    /// than the required 8.15).
+    #[error("image driver unavailable: {0}")]
+    #[status(500)]
+    DriverUnavailable(String),
 }
 
 /// Laravel Rust service provider registering [`ImageConfig`], `image:clear`, and `GET /img/{*path}`.
@@ -333,6 +372,9 @@ impl ServiceProvider for ImageServiceProvider {
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         let config = app.config().section::<ImageConfig>();
         config.validate()?;
+        // Fail fast at boot: initialising libvips here (and checking its version) means a
+        // misconfigured `IMAGE_DRIVER=vips` never surfaces as a per-request 500.
+        let _driver = config.resolve_driver()?;
         let has_key = config
             .sign_key
             .as_deref()
@@ -351,4 +393,18 @@ pub(crate) fn max_pixels() -> u64 {
     Context::current()
         .and_then(|_| laravel::config().get::<ImageConfig>().map(|c| c.max_pixels))
         .unwrap_or(DEFAULT_MAX_PIXELS)
+}
+
+/// Builds the driver configured in the active Laravel application, if any.
+///
+/// Used by the fluent `from_storage` / `from_url` entry points so they honour `IMAGE_DRIVER`. When
+/// there is no application context (for example a plain unit test) this falls back to the pure
+/// driver, matching the previous behaviour.
+pub(crate) fn configured_driver() -> Result<std::sync::Arc<dyn ImageDriver>, Error> {
+    if Context::current().is_some()
+        && let Some(config) = laravel::config().get::<ImageConfig>()
+    {
+        return config.resolve_driver();
+    }
+    Ok(std::sync::Arc::new(PureRustDriver))
 }

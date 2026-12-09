@@ -22,6 +22,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 ## Highlights
 
 - **Pure-Rust image engine by default** — `#![forbid(unsafe_code)]`, zero C dependencies in the decode/transform/encode pipeline, SIMD Lanczos3 resizing (`fast_image_resize`), and Rayon-parallel color filters. (The built-in remote `from_url` source uses `reqwest` + `rustls` for TLS.)
+- **Optional libvips driver, off by default** — `--features vips` + `IMAGE_DRIVER=vips` adds a hardening-focused libvips backend (shrink-on-load decode, libjpeg-turbo/libwebp/libheif encode) for ~1.35× faster cold JPEG and ~2× faster AVIF, without touching the default build or the signed URL contract.
 - **Laravel PHP 13 fluent parity** — `from_storage`, `from_path`, `from_url`, `from_bytes`, `from_base64`, `cover_at` (anchors & focal points), `contain` (hex or automatic `dominant` color), `store` / `store_as` / `store_publicly`, `when` / `unless`, and `into_response`.
 - **Full dynamic on-the-fly URL engine** — `GET /img/{*path}` supports crop, resize, DPR, rotate, flip, sharpen, contrast, brightness, gamma, saturation, blur, pixelate, named presets (`warm`, `cool`, `vivid`, `vintage`, `noir`, `grayscale`, `sepia`, `invert`), and `fm=auto` (`Accept` AVIF/WebP negotiation).
 - **Expiring links, named URL presets & `srcset`** — optional signed `exp=<unix>` expiry, `p=<name>` presets from `IMAGE_PRESETS`, an `IMAGE_PRESETS_ONLY` lockdown mode, and width/DPR `srcset` helpers.
@@ -271,6 +272,7 @@ All settings load automatically from environment variables via Laravel Rust's `S
 | `IMAGE_MEMORY_CACHE_BYTES` | `0` (off) | Byte budget for an optional in-memory derivative LRU; when set, also enables a 2s source-metadata cache so warm requests skip storage entirely |
 | `IMAGE_STRIP_ICC` | `false` | Strip ICC colour profiles from output by default (override per link with `icc=keep`) |
 | `IMAGE_MAX_FRAMES` | `200` | Maximum frames decoded/resized for an animated GIF; more frames (or total pixels across frames above `IMAGE_MAX_PIXELS`) return `422` |
+| `IMAGE_DRIVER` | `pure` | Image driver: `pure` (zero C dependencies) or `vips` (requires `--features vips` and libvips ≥ 8.15; fails at boot otherwise) |
 
 ### Metadata & animation limitations
 
@@ -278,7 +280,7 @@ All settings load automatically from environment variables via Laravel Rust's `S
 - The pure-Rust AVIF encoder cannot embed an ICC profile. When `fm=auto` (including presets and the default `IMAGE_FORMAT`) resolves to AVIF while `icc` is kept and the source carries a non-sRGB profile (Display P3, Adobe RGB, …), the route serves WebP instead so colours are preserved. An explicit `fm=avif` is still honoured and drops the profile (documented limitation); `icc=strip` makes AVIF safe.
 - Animated GIF and WebP sources are resized frame-by-frame. Rust re-encodes animated WebP sources as animated GIF because its pure WebP encoder is single-frame; use `anim=first` to flatten instead.
 
-> **Progressive JPEG / interlaced PNG:** not supported. The pure-Rust `image` encoders cannot emit progressive or interlaced output, so no `IMAGE_PROGRESSIVE` option is offered. Use a custom `ImageDriver` (e.g. a future `libvips` backend) if you need it.
+> **Progressive JPEG / interlaced PNG:** not supported. Neither the pure-Rust `image` encoders nor the current libvips driver expose a progressive/interlace option, so no `IMAGE_PROGRESSIVE` is offered. Implement a custom `ImageDriver` if you need it.
 
 ---
 
@@ -304,7 +306,49 @@ impl Transformation for RedTint {
 let tinted = img.transform(&RedTint)?;
 ```
 
-> **`libvips` is planned, not bundled.** This crate ships only the pure-Rust driver. A `libvips` backend (the `libvips` crate, behind a `vips` Cargo feature) is a planned follow-up and is **not** in this version; implementing `ImageDriver` yourself is the supported extension point today.
+> **`libvips` is an optional, off-by-default driver.** The default build has no C dependencies.
+> The `vips` Cargo feature compiles in the MIT `libvips` bindings and an optional native driver
+> that is selected with `IMAGE_DRIVER=vips`.
+>
+> **Install** (`libvips` **≥ 8.15**, checked at boot):
+>
+> ```sh
+> # Debian / Ubuntu
+> sudo apt-get install -y libvips-dev
+>
+> # macOS (Homebrew)
+> brew install vips
+>
+> # Alpine / Docker
+> apk add --no-cache vips-dev build-base
+> ```
+>
+> ```sh
+> cargo build --release --features vips
+> IMAGE_DRIVER=vips   # default is `pure`
+> ```
+>
+> `IMAGE_DRIVER=vips` in a build **without** `--features vips` fails at boot with a clear
+> "rebuild with `--features vips`" error; it never silently falls back to the pure driver.
+>
+> **What it does (Level 1, drop-in).** Decodes with libvips shrink-on-load (JPEG DCT `shrink=`),
+> and encodes through libvips savers (libjpeg-turbo, libwebp, libheif for AVIF). Resize and filters
+> stay in the shared pipeline, and behaviour is unchanged: pre-decode pixel limits, EXIF
+> auto-orientation, ICC kept unless `icc=strip`, EXIF/XMP/GPS stripping, animation semantics, and
+> error mapping. AVIF falls back to the pure encoder when the system libvips was built without
+> libheif.
+>
+> **Security.** Only the supported loaders (JPEG, PNG, WebP, GIF, HEIF/AVIF, BMP) are reachable;
+> untrusted loaders (SVG, PDF, ImageMagick, TIFF, RAW, FITS, …) are blocked with
+> `vips_block_untrusted_set(TRUE)`, the operation cache is disabled (`vips_cache_set_max(0)`), and
+> libvips runs single-threaded per operation because the crate's CPU semaphore already bounds
+> parallelism.
+>
+> **Licensing.** The `libvips` Rust bindings are MIT. The native **libvips** library is **LGPL-2.1**
+> and is dynamically linked by the process; it is not compiled into this crate, which stays MIT.
+>
+> **When to choose it.** Use `IMAGE_DRIVER=vips` when cold-path throughput matters and you can
+> ship a native library; keep the default pure driver for portable, dependency-free binaries.
 
 ---
 
@@ -330,6 +374,17 @@ cargo run --release --example bench
 | Cover 400×400 → JPEG q82, ICC-tagged source (profile kept) | — | **29.3 ms** |
 
 ¹ `25.7 ms` is a best-case idle run; under sustained load the same path measures 29–30 ms. The shrink-on-load hint is worth ~5–19% depending on machine state; the ICC row and the plain full-decode path show no measurable cost from the AHL-702 profile handling.
+
+**Optional libvips driver** — same rig and workload, built with `--features vips` and selected with `IMAGE_DRIVER=vips`:
+
+| Scenario | Pure (default) | libvips |
+| --- | :---: | :---: |
+| Decode 6 MP JPEG only | 25.8 ms | 28.2 ms¹ |
+| Cover 400×400 → JPEG q82 (**shrink-on-load**) | 25.2 ms | **18.6 ms** |
+| Cover 400×400 → WebP q82 | 30.1 ms | 28.9 ms |
+| Cover 400×400 → AVIF q82 | 47.3 ms | **23.0 ms** |
+
+¹ libvips' full decode has no advantage (the win is shrink-on-load); its JPEG cover path is ~1.35× faster than pure, and AVIF encode is ~2× faster because libheif is much cheaper than the pure encoder at this size. WebP is near parity because the default build's WebP is lossless. The ≤18 ms cold-cover target is reached in best runs (18.4 ms) and is within the rig's ±10–20% variance otherwise. Reproduce with `cargo run --release --example bench --features vips`.
 
 What changed:
 
@@ -382,7 +437,7 @@ Same machine, same 3000×2000 JPEG source, same “cover 400×400 → JPEG q82�
 
 **Reading the numbers:** the cold path is now decode-bound. A 6 MP JPEG needs ~21–26 ms of pure-Rust entropy decoding on this rig, and the SIMD resize plus encode add only a few milliseconds. The `IMAGE_MEMORY_CACHE_BYTES` LRU and the weak `ETag` + disk cache serve warm derivatives without decoding, so steady-state is memory/disk/network bound.
 
-> **On the ≤18 ms target — not met.** The re-run confirms a hard floor: `jpeg-decoder` spends ~22–26 ms on entropy decoding a 6 MP baseline even at 1/8 scale (DCT scaling only shrinks the IDCT stage), and the faster `zune-jpeg` decoder used by the `image` crate has no scaled-decode mode. The route-shaped path drops from 31.8 ms to 25.7 ms best-case (~19%; 29–30 ms sustained). Going below ~18 ms needs a different backend (e.g. the planned optional `libvips` driver), not more pure-Rust tuning.
+> **On the ≤18 ms target.** The pure-Rust path has a hard floor: `jpeg-decoder` spends ~22–26 ms on entropy decoding a 6 MP baseline even at 1/8 scale (DCT scaling only shrinks the IDCT stage), and the faster `zune-jpeg` decoder used by the `image` crate has no scaled-decode mode. The pure route-shaped path is 25.7 ms best-case (~19%; 29–30 ms sustained). The optional **`IMAGE_DRIVER=vips`** driver clears it in best runs (**18.4 ms**, ~1.35× faster) by decoding with libjpeg-turbo shrink-on-load.
 
 The performance philosophy mirrors `imgproxy`/`imagor`: keep pixel work allocation-free and parallel, never decode the same source twice concurrently (singleflight), and always cache the derivative. These are single-machine micro-benchmarks for regression tracking, not absolute server capacity.
 

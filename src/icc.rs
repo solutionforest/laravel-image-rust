@@ -28,14 +28,17 @@ pub(crate) fn classify(profile: Option<&[u8]>) -> SourceIcc {
 /// Reads the source header (no pixel decode) and classifies its embedded ICC profile.
 #[must_use]
 pub(crate) fn source_icc(bytes: &[u8]) -> SourceIcc {
-    let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
-        return SourceIcc::None;
-    };
-    let Ok(mut decoder) = reader.into_decoder() else {
-        return SourceIcc::None;
-    };
-    let profile = decoder.icc_profile().ok().flatten();
-    classify(profile.as_deref())
+    classify(raw_profile(bytes).as_deref())
+}
+
+/// Reads the raw embedded ICC profile bytes from the source header (no pixel decode).
+#[must_use]
+pub(crate) fn raw_profile(bytes: &[u8]) -> Option<Vec<u8>> {
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    decoder.icc_profile().ok().flatten()
 }
 
 /// Parses the human-readable description from an ICC profile's `desc` or `mluc` tag.

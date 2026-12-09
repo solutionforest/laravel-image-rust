@@ -30,6 +30,7 @@
       <nav aria-label="Documentation">
         <a href="#quick-start">Quick start</a>
         <a href="#signed-urls">Signed URLs</a>
+        <a href="#libvips">libvips</a>
         <a href="#reference">Reference</a>
         <a href="https://github.com/solutionforest/laravel-image-rust">GitHub</a>
       </nav>
@@ -107,6 +108,30 @@ let card = preset_url(
         </article>
       </div>
       <p>The route caches derivatives and can return <code>304 Not Modified</code> for matching ETags. With <code>fm=auto</code>, it negotiates the format from the request’s <code>Accept</code> header. Configure your CDN to honor <code>Vary: Accept</code>.</p>
+    </section>
+
+    <section id="libvips" aria-labelledby="libvips-title">
+      <h2 id="libvips-title">Optional libvips driver</h2>
+      <p>The default build is pure Rust with no C dependencies. For maximum cold-path throughput, build with the optional <code>vips</code> feature and select it at runtime. It uses libvips shrink-on-load decoding and libvips encoders while keeping the same signed-URL contract and behaviour.</p>
+      <div class="grid">
+        <article>
+          <h3>Install and enable</h3>
+          <pre tabindex="0"><code># Debian / Ubuntu
+sudo apt-get install -y libvips-dev
+# macOS
+brew install vips
+# Alpine / Docker
+apk add --no-cache vips-dev build-base</code></pre>
+          <pre tabindex="0"><code>cargo build --release --features vips
+IMAGE_DRIVER=vips   # default is `pure`</code></pre>
+          <p>Requires libvips <strong>≥ 8.15</strong> (checked at boot). <code>IMAGE_DRIVER=vips</code> in a build without the feature fails at boot instead of silently falling back.</p>
+        </article>
+        <article>
+          <h3>Safety and licensing</h3>
+          <p>Only the supported loaders (JPEG, PNG, WebP, GIF, HEIF/AVIF, BMP) are reachable; untrusted loaders such as SVG, PDF, ImageMagick, and TIFF are blocked, the operation cache is off, and libvips runs single-threaded per operation.</p>
+          <p>The bindings crate is MIT. Native <strong>libvips</strong> is <strong>LGPL-2.1</strong> and is dynamically linked by your process; this crate stays MIT. Roughly 1.35× faster cold JPEG and ~2× faster AVIF than the pure driver.</p>
+        </article>
+      </div>
     </section>
 
     <section id="reference" aria-labelledby="reference-title">

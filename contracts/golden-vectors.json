@@ -190,6 +190,93 @@
       "normalized_path": "anim/sticker.gif",
       "input_query": "anim=loop",
       "expect_error": true
+    },
+    {
+      "name": "auto_quality_standard",
+      "key": "another-secret-key",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "fm=webp&q=auto&w=800",
+      "canonical_query": "w=800&fm=webp&q=auto",
+      "signature": "ab4d986da69ca50c0c5e9b0de14c1c0f"
+    },
+    {
+      "name": "auto_quality_eco",
+      "key": "another-secret-key",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "q=auto:eco&fm=avif",
+      "canonical_query": "fm=avif&q=auto:eco",
+      "signature": "b2eec8b1b6af828cbe800678d9b7edb9"
+    },
+    {
+      "name": "auto_quality_best",
+      "key": "another-secret-key",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "q=auto:best&h=600",
+      "canonical_query": "h=600&q=auto:best",
+      "signature": "8a6f3ab8fa0e2feb7ca1eb577d976fa0"
+    },
+    {
+      "name": "smart_cover_crop",
+      "key": "another-secret-key",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "pos=smart&w=400&h=400&fit=cover",
+      "canonical_query": "w=400&h=400&fit=cover&pos=smart",
+      "signature": "3daf41b275ccc081d6054a52a31a9aee"
+    },
+    {
+      "name": "trim_true",
+      "key": "another-secret-key",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "trim=true&w=300",
+      "canonical_query": "w=300&trim=true",
+      "signature": "55a2dab690b3ea572f4723f0fefbb60f"
+    },
+    {
+      "name": "trim_tolerance",
+      "key": "another-secret-key",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "w=300&trim=25",
+      "canonical_query": "w=300&trim=25",
+      "signature": "c86662d2445b40813fd215ac6bea948a"
+    },
+    {
+      "name": "combined_smart_trim_auto",
+      "key": "another-secret-key",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "q=auto:eco&fm=auto&trim=12&pos=smart&w=500",
+      "canonical_query": "w=500&pos=smart&trim=12&fm=auto&q=auto:eco",
+      "signature": "423667f15efb55724b4ae7d044b3fb4f"
+    },
+    {
+      "name": "invalid_q_auto_tier_rejected",
+      "key": "another-secret-key",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "q=auto:max",
+      "expect_error": true
+    },
+    {
+      "name": "invalid_trim_range_rejected",
+      "key": "another-secret-key",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "trim=0",
+      "expect_error": true
+    },
+    {
+      "name": "invalid_trim_value_rejected",
+      "key": "another-secret-key",
+      "path": "photos/hero.jpg",
+      "normalized_path": "photos/hero.jpg",
+      "input_query": "trim=abc",
+      "expect_error": true
     }
   ]
 }

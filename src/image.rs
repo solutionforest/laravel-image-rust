@@ -56,6 +56,8 @@ pub enum Position {
         /// Vertical focal coordinate (`0` = top, `100` = bottom).
         y: u8,
     },
+    /// Content-aware saliency focal point (`pos=smart`), resolved at crop time.
+    Smart,
 }
 
 impl Position {
@@ -72,7 +74,7 @@ impl Position {
     #[must_use]
     pub fn ratios(self) -> (f64, f64) {
         match self {
-            Self::Center => (0.5, 0.5),
+            Self::Center | Self::Smart => (0.5, 0.5),
             Self::Top => (0.5, 0.0),
             Self::Bottom => (0.5, 1.0),
             Self::Left => (0.0, 0.5),
@@ -101,10 +103,11 @@ impl FromStr for Position {
             "top-right" => Ok(Self::TopRight),
             "bottom-left" => Ok(Self::BottomLeft),
             "bottom-right" => Ok(Self::BottomRight),
+            "smart" => Ok(Self::Smart),
             _ => {
                 let Some((xs, ys)) = trimmed.split_once(',') else {
                     return Err(Error::InvalidParameter(format!(
-                        "invalid position `{s}`: expected center/top/bottom/left/right/top-left/top-right/bottom-left/bottom-right or `fx,fy`"
+                        "invalid position `{s}`: expected center/top/bottom/left/right/top-left/top-right/bottom-left/bottom-right/smart or `fx,fy`"
                     )));
                 };
                 let fx: f32 = xs.trim().parse().map_err(|_| {
@@ -136,6 +139,7 @@ impl fmt::Display for Position {
             Self::TopRight => f.write_str("top-right"),
             Self::BottomLeft => f.write_str("bottom-left"),
             Self::BottomRight => f.write_str("bottom-right"),
+            Self::Smart => f.write_str("smart"),
             Self::Focal { x, y } => {
                 write!(
                     f,
@@ -621,7 +625,11 @@ impl Image {
             resize_rgba(&self.rgba, scaled_w, scaled_h)
         };
 
-        let (fx, fy) = position.ratios();
+        let (fx, fy) = if position == Position::Smart {
+            smart_focal(&resized)
+        } else {
+            position.ratios()
+        };
         let x = ((f64::from(scaled_w - dst_w) * fx).round() as u32).min(scaled_w - dst_w);
         let y = ((f64::from(scaled_h - dst_h) * fy).round() as u32).min(scaled_h - dst_h);
 
@@ -674,6 +682,17 @@ impl Image {
         let cw = width.max(1).min(src_w - cx);
         let ch = height.max(1).min(src_h - cy);
         self.rgba = crop_rgba(&self.rgba, cw, ch, cx, cy);
+        self
+    }
+
+    /// Trims a uniform border (solid colour or transparency) around the edges.
+    ///
+    /// `tolerance` (`1..=100`) scales the per-channel difference allowed between a
+    /// border pixel and the sampled edge colour. A fully uniform image is left
+    /// unchanged so a 1×1 transparent icon never collapses to nothing.
+    #[must_use]
+    pub fn trim(mut self, tolerance: u8) -> Self {
+        self.rgba = trim_rgba(&self.rgba, tolerance);
         self
     }
 
@@ -987,8 +1006,51 @@ impl Image {
         } else {
             None
         };
+        // Lossy PNG (q < 100) uses the in-tree perceptual palette quantizer for TinyPNG-class
+        // savings, independent of the active driver. Images carrying a colour profile stay
+        // lossless so the ICC chunk is never dropped.
+        if format == Format::Png && quality < 100 && icc.is_none() {
+            return crate::quantize::encode_indexed_png(
+                &self.rgba,
+                crate::quantize::palette_size(quality),
+            );
+        }
         self.driver
             .encode_with_icc(&self.rgba, format, quality, icc)
+    }
+
+    /// Encodes the image at a perceptual auto-quality tier (`q=auto*`).
+    ///
+    /// For lossy formats (JPEG, WebP, AVIF) a bounded binary search picks the
+    /// smallest quality meeting the tier's SSIMULACRA2 target. PNG is lossless
+    /// by nature, so the tier selects a palette size before quantization instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encode`] if encoding fails.
+    pub fn encode_auto(
+        &self,
+        format: Format,
+        auto: crate::quality::AutoQuality,
+        keep_icc: bool,
+    ) -> Result<Vec<u8>, Error> {
+        if !crate::quality::supports_search(format) {
+            let quality = match auto {
+                crate::quality::AutoQuality::Eco => 55,
+                crate::quality::AutoQuality::Standard => 78,
+                crate::quality::AutoQuality::Best => 92,
+            };
+            return self.encode_with_icc(format, quality, keep_icc);
+        }
+        let icc = if keep_icc {
+            self.icc_profile.as_deref()
+        } else {
+            None
+        };
+        crate::quality::search(&self.rgba, auto.target(), |quality| {
+            self.driver
+                .encode_with_icc(&self.rgba, format, quality, icc)
+        })
     }
 
     /// Encodes the image using its currently selected format and quality.
@@ -1019,6 +1081,52 @@ impl Image {
             "data:{};base64,{}",
             self.format.mime_type(),
             self.to_base64()?
+        ))
+    }
+
+    /// Encodes a compact (~25 byte) `ThumbHash` placeholder for this image.
+    ///
+    /// The image is first scaled to fit within 100×100 (`ThumbHash`'s useful
+    /// resolution) before the DCT-based hash is computed.
+    #[must_use]
+    pub fn thumbhash(&self) -> Vec<u8> {
+        let (w, h) = scaled_size(self.width(), self.height(), Some(100), Some(100), false);
+        let small = if (w, h) == self.dimensions() {
+            self.rgba.clone()
+        } else {
+            resize_rgba(&self.rgba, w, h)
+        };
+        thumbhash::rgba_to_thumb_hash(
+            small.width() as usize,
+            small.height() as usize,
+            small.as_raw(),
+        )
+    }
+
+    /// Base64 encoding of [`Image::thumbhash`], suitable for inline embedding.
+    #[must_use]
+    pub fn thumbhash_base64(&self) -> String {
+        BASE64_STANDARD.encode(self.thumbhash())
+    }
+
+    /// Decodes the `ThumbHash` back into a blurred `data:image/png;base64,...` URI
+    /// usable directly in an `<img>` `src` placeholder.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Encode`] if the placeholder PNG cannot be produced.
+    pub fn thumbhash_data_uri(&self) -> Result<String, Error> {
+        let hash = self.thumbhash();
+        let (w, h, rgba) = thumbhash::thumb_hash_to_rgba(&hash)
+            .map_err(|()| Error::Encode("invalid ThumbHash".to_owned()))?;
+        let (width, height) = (u32::try_from(w).unwrap_or(1), u32::try_from(h).unwrap_or(1));
+        let image = RgbaImage::from_raw(width, height, rgba)
+            .ok_or_else(|| Error::Encode("invalid ThumbHash pixel buffer".to_owned()))?;
+        let placeholder = Self::from_rgba(image, Format::Png);
+        let encoded = placeholder.encode(Format::Png, 100)?;
+        Ok(format!(
+            "data:image/png;base64,{}",
+            BASE64_STANDARD.encode(encoded)
         ))
     }
 
@@ -1282,6 +1390,121 @@ fn join_storage_path(dir: &str, name: &str) -> String {
     } else {
         format!("{dir}/{name}")
     }
+}
+
+/// Maximum per-channel difference allowed while scanning a uniform border.
+fn trim_threshold(tolerance: u8) -> u8 {
+    let scaled = u16::from(tolerance.min(100)) * 255 / 100;
+    u8::try_from(scaled).unwrap_or(100)
+}
+
+fn pixel_matches(px: Rgba<u8>, reference: Rgba<u8>, threshold: u8) -> bool {
+    px.0.iter()
+        .zip(reference.0.iter())
+        .all(|(a, b)| a.abs_diff(*b) <= threshold)
+}
+
+fn row_matches(src: &RgbaImage, y: u32, reference: Rgba<u8>, threshold: u8) -> bool {
+    (0..src.width()).all(|x| pixel_matches(*src.get_pixel(x, y), reference, threshold))
+}
+
+fn column_matches(
+    src: &RgbaImage,
+    x: u32,
+    top: u32,
+    bottom: u32,
+    reference: Rgba<u8>,
+    threshold: u8,
+) -> bool {
+    (top..=bottom).all(|y| pixel_matches(*src.get_pixel(x, y), reference, threshold))
+}
+
+/// Trims a uniform border around `src`; a fully uniform image is returned unchanged.
+fn trim_rgba(src: &RgbaImage, tolerance: u8) -> RgbaImage {
+    let (width, height) = src.dimensions();
+    if width == 0 || height == 0 {
+        return src.clone();
+    }
+    let reference = *src.get_pixel(0, 0);
+    let threshold = trim_threshold(tolerance);
+
+    let mut top = 0_u32;
+    while top < height && row_matches(src, top, reference, threshold) {
+        top += 1;
+    }
+    if top == height {
+        return src.clone();
+    }
+    let mut bottom = height - 1;
+    while bottom > top && row_matches(src, bottom, reference, threshold) {
+        bottom -= 1;
+    }
+    let mut left = 0_u32;
+    while left < width && column_matches(src, left, top, bottom, reference, threshold) {
+        left += 1;
+    }
+    let mut right = width - 1;
+    while right > left && column_matches(src, right, top, bottom, reference, threshold) {
+        right -= 1;
+    }
+    crop_rgba(src, right - left + 1, bottom - top + 1, left, top)
+}
+
+/// Estimates a saliency focal point from edge energy and a mild centre bias.
+#[allow(clippy::suboptimal_flops)]
+fn smart_focal(img: &RgbaImage) -> (f64, f64) {
+    let (width, height) = img.dimensions();
+    if width < 3 || height < 3 {
+        return (0.5, 0.5);
+    }
+    let grid_w = width.min(48);
+    let grid_h = height.min(48);
+    let mut luma = vec![0.0_f32; grid_w as usize * grid_h as usize];
+    for gy in 0..grid_h {
+        let sy = (gy * height / grid_h).min(height - 1);
+        for gx in 0..grid_w {
+            let sx = (gx * width / grid_w).min(width - 1);
+            let px = img.get_pixel(sx, sy).0;
+            let alpha = f32::from(px[3]) / 255.0;
+            let value = f32::from(px[0]).mul_add(
+                0.299,
+                f32::from(px[1]).mul_add(0.587, f32::from(px[2]) * 0.114),
+            );
+            luma[gy as usize * grid_w as usize + gx as usize] = value * alpha;
+        }
+    }
+
+    let at = |x: u32, y: u32| -> f32 { luma[y as usize * grid_w as usize + x as usize] };
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    let mut sum_weight = 0.0_f64;
+    for gy in 1..grid_h.saturating_sub(1) {
+        let nx = f64::from(gy) / f64::from(grid_h);
+        for gx in 1..grid_w.saturating_sub(1) {
+            let gx0 = at(gx - 1, gy - 1).mul_add(-1.0, at(gx + 1, gy - 1))
+                + at(gx - 1, gy).mul_add(-2.0, at(gx + 1, gy) * 2.0)
+                + at(gx - 1, gy + 1).mul_add(-1.0, at(gx + 1, gy + 1));
+            let gy0 = at(gx - 1, gy - 1).mul_add(-1.0, at(gx - 1, gy + 1))
+                + at(gx, gy - 1).mul_add(-2.0, at(gx, gy + 1) * 2.0)
+                + at(gx + 1, gy - 1).mul_add(-1.0, at(gx + 1, gy + 1));
+            let energy = gx0.hypot(gy0);
+            let nx_f = f64::from(gx) / f64::from(grid_w);
+            let center_bias = 1.0 - 0.3 * ((nx_f - 0.5).hypot(nx - 0.5) * 2.0).min(1.0);
+            let weight = f64::from(energy) * center_bias;
+            if weight > 0.0 {
+                sum_x += nx_f * weight;
+                sum_y += nx * weight;
+                sum_weight += weight;
+            }
+        }
+    }
+    if sum_weight <= f64::EPSILON {
+        return (0.5, 0.5);
+    }
+    (
+        (sum_x / sum_weight).clamp(0.0, 1.0),
+        (sum_y / sum_weight).clamp(0.0, 1.0),
+    )
 }
 
 pub(crate) fn hex_prefix(bytes: &[u8]) -> String {

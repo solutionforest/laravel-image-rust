@@ -42,6 +42,8 @@ mod format;
 mod icc;
 mod image;
 mod memcache;
+mod quality;
+mod quantize;
 mod remote;
 mod route;
 mod transform;
@@ -64,17 +66,19 @@ pub use crate::filters::Filter;
 pub use crate::format::{Format, OutputFormat};
 pub use crate::icc::SourceIcc;
 pub use crate::image::{CropRect, DEFAULT_MAX_PIXELS, DEFAULT_QUALITY, Flip, Image, Position};
+pub use crate::quality::AutoQuality;
 pub use crate::remote::RemoteSource;
 pub use crate::route::{
     ImageResponse, preset_url, show, signed_preset_url, signed_url, signed_url_until, srcset,
     srcset_dpr, url, url_until,
 };
-pub use crate::transform::{AnimationMode, Fit, Transform, normalize_path, sign, verify};
+pub use crate::transform::{AnimationMode, Fit, Transform, Trim, normalize_path, sign, verify};
 #[cfg(feature = "vips")]
 pub use crate::vips::VipsDriver;
 
 /// Configuration section loaded from `IMAGE_*` environment variables or `with_config`.
 #[derive(Clone, PartialEq, Eq, Section)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ImageConfig {
     /// Maximum source or output pixel count (`width * height`).
     #[env("IMAGE_MAX_PIXELS", default = 40_000_000)]
@@ -131,6 +135,10 @@ pub struct ImageConfig {
     /// build without the feature fails at boot rather than silently using the pure driver.
     #[env("IMAGE_DRIVER", default = DriverKind::Pure)]
     pub driver: DriverKind,
+    /// Emit deterministic CDN purge tags (`Cache-Tag` and `Surrogate-Key`) on responses
+    /// (`IMAGE_CACHE_TAGS`, default false). The tag is `img,img:<sha256-prefix-of-path>`.
+    #[env("IMAGE_CACHE_TAGS", default = false)]
+    pub cache_tags: bool,
 }
 
 impl fmt::Debug for ImageConfig {
@@ -153,6 +161,7 @@ impl fmt::Debug for ImageConfig {
             .field("strip_icc", &self.strip_icc)
             .field("max_frames", &self.max_frames)
             .field("driver", &self.driver)
+            .field("cache_tags", &self.cache_tags)
             .finish()
     }
 }

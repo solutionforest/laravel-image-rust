@@ -31,6 +31,7 @@ pub struct ImageResponse {
     max_age: Option<u32>,
     private: bool,
     vary_accept: bool,
+    cache_tags: Option<String>,
 }
 
 impl ImageResponse {
@@ -48,6 +49,7 @@ impl ImageResponse {
             max_age: None,
             private: false,
             vary_accept: false,
+            cache_tags: None,
         }
     }
 
@@ -79,6 +81,13 @@ impl ImageResponse {
         self
     }
 
+    /// Emits deterministic CDN purge headers (`Cache-Tag` and `Surrogate-Key`) when present.
+    #[must_use]
+    pub fn with_cache_tags(mut self, tags: Option<&str>) -> Self {
+        self.cache_tags = tags.map(ToOwned::to_owned);
+        self
+    }
+
     /// Returns the encoded image bytes.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
@@ -107,6 +116,13 @@ impl IntoResponse for ImageResponse {
         }
         if self.vary_accept {
             builder = builder.header(header::VARY, "Accept");
+        }
+        if let Some(tags) = &self.cache_tags {
+            let name = laravel::axum::http::HeaderName::from_static("cache-tag");
+            let surrogate = laravel::axum::http::HeaderName::from_static("surrogate-key");
+            builder = builder
+                .header(name, tags.clone())
+                .header(surrogate, tags.clone());
         }
         let body = Body::from(self.bytes);
         Response::from_http(
@@ -337,6 +353,12 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
     let vary_accept = matches!(transform.output_format(), Some(OutputFormat::Auto));
     let output_format = transform.resolve_format(&path, accept, config.format);
     let output_quality = transform.output_quality().unwrap_or(config.quality);
+    let auto_quality = transform.auto_quality_mode();
+    let quality_key = auto_quality.map_or_else(
+        || output_quality.to_string(),
+        |auto| auto.as_str().to_owned(),
+    );
+    let cache_tags = config.cache_tags.then(|| cache_tag_value(&path));
 
     let source = resolve_disk(config.source_disk.as_deref())?;
     let mem_limit = config.memory_cache_bytes;
@@ -355,7 +377,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         modified,
         &transform,
         output_format,
-        output_quality,
+        &quality_key,
         strip_icc,
     );
     let cache = resolve_disk(config.cache_disk.as_deref())?;
@@ -371,6 +393,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         config: &config,
         max_age,
         vary_accept,
+        cache_tags: cache_tags.clone(),
     };
     let mut served = load_alias(&cache, mem_limit, &alias_path)
         .await
@@ -386,6 +409,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
             &config,
             max_age,
             vary_accept,
+            cache_tags.as_deref(),
         ));
     }
     if let Some(response) = serve_from_cache(&cache, mem_limit, &serve_ctx, &served).await {
@@ -405,6 +429,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
                 &config,
                 max_age,
                 vary_accept,
+                cache_tags.as_deref(),
             ));
         }
     }
@@ -511,7 +536,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
             modified,
             &transform,
             serve_format,
-            output_quality,
+            &quality_key,
             strip_icc,
         )
     };
@@ -563,6 +588,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
             &config,
             max_age,
             vary_accept,
+            cache_tags.as_deref(),
         ));
     }
 
@@ -599,7 +625,10 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
                     driver,
                 )?;
                 let processed = transform_clone.apply_with_limit(image, max_pixels)?;
-                processed.encode_with_icc(serve_format, output_quality, !strip_icc)
+                auto_quality.map_or_else(
+                    || processed.encode_with_icc(serve_format, output_quality, !strip_icc),
+                    |auto| processed.encode_auto(serve_format, auto, !strip_icc),
+                )
             }
         }
     })
@@ -620,6 +649,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         &config,
         max_age,
         vary_accept,
+        cache_tags.as_deref(),
     ))
 }
 
@@ -643,12 +673,14 @@ fn cached_response(
     config: &ImageConfig,
     max_age: u32,
     vary_accept: bool,
+    cache_tags: Option<&str>,
 ) -> Response {
     ImageResponse::from_bytes(bytes, format)
         .with_weak_etag(key_hash)
         .max_age(max_age)
         .private(config.private)
         .vary_accept(vary_accept)
+        .with_cache_tags(cache_tags)
         .into_response()
 }
 
@@ -671,6 +703,7 @@ fn not_modified_response(
     config: &ImageConfig,
     max_age: u32,
     vary_accept: bool,
+    cache_tags: Option<&str>,
 ) -> Response {
     let mut builder = laravel::axum::http::Response::builder()
         .status(StatusCode::NOT_MODIFIED)
@@ -681,6 +714,13 @@ fn not_modified_response(
         );
     if vary_accept {
         builder = builder.header(header::VARY, "Accept");
+    }
+    if let Some(tags) = cache_tags {
+        let name = laravel::axum::http::HeaderName::from_static("cache-tag");
+        let surrogate = laravel::axum::http::HeaderName::from_static("surrogate-key");
+        builder = builder
+            .header(name, tags.to_owned())
+            .header(surrogate, tags.to_owned());
     }
     Response::from_http(
         builder
@@ -717,6 +757,7 @@ struct ServeContext<'a> {
     config: &'a ImageConfig,
     max_age: u32,
     vary_accept: bool,
+    cache_tags: Option<String>,
 }
 
 /// Path of the alias file stored beside a derivative for a negotiated `key_hash`.
@@ -788,6 +829,7 @@ async fn serve_from_cache(
             ctx.config,
             ctx.max_age,
             ctx.vary_accept,
+            ctx.cache_tags.as_deref(),
         ));
     }
     if let Ok(cached) = cache.get(&cache_file).await {
@@ -799,6 +841,7 @@ async fn serve_from_cache(
             ctx.config,
             ctx.max_age,
             ctx.vary_accept,
+            ctx.cache_tags.as_deref(),
         ));
     }
     None
@@ -858,7 +901,7 @@ fn cache_hash(
     modified: u64,
     transform: &Transform,
     format: Format,
-    quality: u8,
+    quality_key: &str,
     strip_icc: bool,
 ) -> String {
     let mut hasher = Sha256::new();
@@ -869,9 +912,15 @@ fn cache_hash(
     hasher.update(transform.cache_query().as_bytes());
     hasher.update(b"\0");
     hasher.update(format.as_str().as_bytes());
-    hasher.update([quality]);
+    hasher.update(quality_key.as_bytes());
     hasher.update([u8::from(strip_icc)]);
     hex_prefix(&hasher.finalize()[..16])
+}
+
+/// Builds the deterministic CDN purge tag for a source path: `img,img:<sha256-prefix>`.
+fn cache_tag_value(path: &str) -> String {
+    let digest = Sha256::digest(path.as_bytes());
+    format!("img,img:{}", hex_prefix(&digest[..8]))
 }
 
 fn cache_control(seconds: u32, private: bool) -> String {

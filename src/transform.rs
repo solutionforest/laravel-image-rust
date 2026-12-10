@@ -14,18 +14,20 @@ use crate::color::Background;
 use crate::filters::Filter;
 use crate::format::{Format, OutputFormat};
 use crate::image::{CropRect, Flip, Image, Position, hex_prefix, scaled_size};
+use crate::quality::AutoQuality;
 use crate::{Error, ImageConfig};
 
 type HmacSha256 = Hmac<Sha256>;
 
 /// Canonical parameter serialization order shared with `solutionforest/laravel-image-go`.
-const PARAM_ORDER: [&str; 22] = [
+const PARAM_ORDER: [&str; 23] = [
     "w",
     "h",
     "dpr",
     "fit",
     "pos",
     "crop",
+    "trim",
     "bg",
     "rot",
     "flip",
@@ -137,6 +139,7 @@ fn apply_param(transform: &mut Transform, key: &str, val: &str) -> Result<(), Er
         "fit" => transform.fit = val.parse()?,
         "pos" => transform.position = val.parse()?,
         "crop" => transform.crop = Some(val.parse()?),
+        "trim" => transform.trim = Some(val.parse()?),
         "bg" => transform.background = Some(val.parse()?),
         "rot" => {
             let deg: i16 = parse_num(key, val)?;
@@ -228,13 +231,23 @@ fn apply_param(transform: &mut Transform, key: &str, val: &str) -> Result<(), Er
         }
         "fm" => transform.format = Some(val.parse()?),
         "q" => {
-            let q: u8 = parse_num(key, val)?;
-            if !(1..=100).contains(&q) {
-                return Err(Error::InvalidParameter(
-                    "q must be between 1 and 100".to_owned(),
-                ));
+            let trimmed = val.trim();
+            if trimmed.eq_ignore_ascii_case("auto")
+                || trimmed.eq_ignore_ascii_case("auto:eco")
+                || trimmed.eq_ignore_ascii_case("auto:best")
+            {
+                transform.auto_quality = Some(trimmed.parse()?);
+                transform.quality = None;
+            } else {
+                let q: u8 = parse_num(key, val)?;
+                if !(1..=100).contains(&q) {
+                    return Err(Error::InvalidParameter(
+                        "q must be between 1 and 100".to_owned(),
+                    ));
+                }
+                transform.quality = Some(q);
+                transform.auto_quality = None;
             }
-            transform.quality = Some(q);
         }
         "icc" => match val.trim().to_ascii_lowercase().as_str() {
             "strip" => transform.strip_icc = Some(true),
@@ -324,6 +337,57 @@ impl fmt::Display for Fit {
     }
 }
 
+/// Auto-trim specification (`trim=true` or `trim=<1..=100>` tolerance).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Trim {
+    /// `trim=true` — trim with the default tolerance of 10.
+    True,
+    /// `trim=<tolerance>` — trim with an explicit `1..=100` tolerance.
+    Tolerance(u8),
+}
+
+impl Trim {
+    /// Tolerance percentage used by the pure trim scanner.
+    #[must_use]
+    pub const fn tolerance(self) -> u8 {
+        match self {
+            Self::True => 10,
+            Self::Tolerance(value) => value,
+        }
+    }
+}
+
+impl FromStr for Trim {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("true") {
+            return Ok(Self::True);
+        }
+        let tolerance: u8 = trimmed.parse().map_err(|_| {
+            Error::InvalidParameter(format!(
+                "trim must be true or a tolerance between 1 and 100, not `{value}`"
+            ))
+        })?;
+        if !(1..=100).contains(&tolerance) {
+            return Err(Error::InvalidParameter(
+                "trim tolerance must be between 1 and 100".to_owned(),
+            ));
+        }
+        Ok(Self::Tolerance(tolerance))
+    }
+}
+
+impl fmt::Display for Trim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::True => f.write_str("true"),
+            Self::Tolerance(value) => write!(f, "{value}"),
+        }
+    }
+}
+
 /// How an animated source (GIF/WebP) is handled (`anim=...`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AnimationMode {
@@ -372,6 +436,7 @@ pub struct Transform {
     fit: Fit,
     position: Position,
     crop: Option<CropRect>,
+    trim: Option<Trim>,
     background: Option<Background>,
     rotate: Option<u16>,
     flip: Option<Flip>,
@@ -385,6 +450,7 @@ pub struct Transform {
     filters: Vec<Filter>,
     format: Option<OutputFormat>,
     quality: Option<u8>,
+    auto_quality: Option<AutoQuality>,
     strip_icc: Option<bool>,
     animation: AnimationMode,
     expires_at: Option<u64>,
@@ -448,6 +514,20 @@ impl Transform {
     #[must_use]
     pub const fn background(mut self, background: Background) -> Self {
         self.background = Some(background);
+        self
+    }
+
+    /// Auto-trims a solid border or whitespace before resize (`trim=<tolerance>`).
+    #[must_use]
+    pub fn trim(mut self, tolerance: u8) -> Self {
+        self.trim = Some(Trim::Tolerance(tolerance.clamp(1, 100)));
+        self
+    }
+
+    /// Auto-trims with the default tolerance (`trim=true`).
+    #[must_use]
+    pub const fn trim_auto(mut self) -> Self {
+        self.trim = Some(Trim::True);
         self
     }
 
@@ -543,6 +623,15 @@ impl Transform {
     #[must_use]
     pub const fn quality(mut self, quality: u8) -> Self {
         self.quality = Some(quality);
+        self.auto_quality = None;
+        self
+    }
+
+    /// Selects perceptual auto-quality (`q=auto`, `q=auto:eco`, `q=auto:best`).
+    #[must_use]
+    pub const fn auto_quality(mut self, auto: AutoQuality) -> Self {
+        self.auto_quality = Some(auto);
+        self.quality = None;
         self
     }
 
@@ -595,6 +684,18 @@ impl Transform {
         self.quality
     }
 
+    /// Configured perceptual auto-quality tier, if any (`q=auto*`).
+    #[must_use]
+    pub const fn auto_quality_mode(&self) -> Option<AutoQuality> {
+        self.auto_quality
+    }
+
+    /// Configured auto-trim tolerance, if any (`trim`).
+    #[must_use]
+    pub fn trim_tolerance(&self) -> Option<u8> {
+        self.trim.map(Trim::tolerance)
+    }
+
     /// Configured animation mode (`anim`).
     #[must_use]
     pub const fn animation_mode(&self) -> AnimationMode {
@@ -620,6 +721,7 @@ impl Transform {
             && self.fit == Fit::ScaleDown
             && self.position == Position::Center
             && self.crop.is_none()
+            && self.trim.is_none()
             && self.background.is_none()
             && self.rotate.is_none()
             && self.flip.is_none()
@@ -633,6 +735,7 @@ impl Transform {
             && self.filters.is_empty()
             && self.format.is_none()
             && self.quality.is_none()
+            && self.auto_quality.is_none()
             && self.animation == AnimationMode::Auto
     }
 
@@ -703,6 +806,9 @@ impl Transform {
         if let Some(crop) = self.crop {
             push("crop", &crop);
         }
+        if let Some(trim) = self.trim {
+            push("trim", &trim);
+        }
         if let Some(bg) = self.background {
             push("bg", &bg);
         }
@@ -750,6 +856,9 @@ impl Transform {
         }
         if let Some(q) = self.quality {
             push("q", &q);
+        }
+        if let Some(auto) = self.auto_quality {
+            push("q", &auto);
         }
         if let Some(strip) = self.strip_icc {
             push("icc", if strip { &"strip" } else { &"keep" });
@@ -977,6 +1086,11 @@ impl Transform {
         // 1. Explicit pre-resize crop
         if let Some(rect) = self.crop {
             image = image.crop(rect.width, rect.height, rect.x, rect.y);
+        }
+
+        // 1b. Auto-trim a uniform border before resize/cover.
+        if let Some(trim) = self.trim {
+            image = image.trim(trim.tolerance());
         }
 
         // 2a. Arbitrary rotation & flips happen before the resize (canvas grows with the angle).

@@ -30,6 +30,7 @@ fn default_config() -> ImageConfig {
         strip_icc: false,
         max_frames: 200,
         driver: laravel_image::DriverKind::Pure,
+        cache_tags: false,
     }
 }
 

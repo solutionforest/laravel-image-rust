@@ -105,6 +105,28 @@ pub trait ImageDriver: fmt::Debug + Send + Sync {
         let _ = icc;
         self.encode(image, format, quality)
     }
+
+    /// Picks a `width` x `height` crop of `image` using a content-aware saliency strategy
+    /// (`pos=smart`).
+    ///
+    /// Returns `None` to use the shared in-tree saliency focal point. Drivers backed by a native
+    /// smart-crop (such as the libvips `smartcrop` attention strategy) override this so the
+    /// operation runs on their own code. The returned image must be exactly `width` x `height`.
+    fn smart_crop(&self, image: &RgbaImage, width: u32, height: u32) -> Option<RgbaImage> {
+        let _ = (image, width, height);
+        None
+    }
+
+    /// Trims a uniform border around `image` (`trim=...`) using the driver's own implementation.
+    ///
+    /// `tolerance` is the URL tolerance (`1..=100`, 100 = most permissive). Returns `None` to use
+    /// the shared in-tree edge scanner, which is what the pure driver does. Native drivers (such
+    /// as libvips `find_trim`) override this. A fully uniform image must be returned unchanged so
+    /// a 1x1 transparent icon never collapses.
+    fn trim(&self, image: &RgbaImage, tolerance: u8) -> Option<RgbaImage> {
+        let _ = (image, tolerance);
+        None
+    }
 }
 
 /// Which [`ImageDriver`] implementation the application should use (`IMAGE_DRIVER`).

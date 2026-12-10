@@ -487,6 +487,21 @@ fn smart_crop_and_trim_use_libvips_and_keep_the_url_geometry() {
         pure_trim.dimensions(),
         "libvips find_trim must match the pure trim geometry"
     );
+
+    // Letterbox bars (border on one axis only) must still be trimmed by both drivers.
+    let mut letterbox = RgbaImage::from_pixel(200, 200, image::Rgba([0, 0, 0, 255]));
+    image::imageops::replace(&mut letterbox, &bordered_rgba(200, 160, 0), 0, 20);
+    let letterbox = source_png(&letterbox);
+    for (name, driver) in [("pure", &pure), ("vips", &vips)] {
+        let img = Image::from_bytes_with_limit_and_hint_and_driver(
+            &letterbox,
+            u64::MAX,
+            None,
+            Arc::clone(driver),
+        )
+        .expect("decode");
+        assert_eq!(img.trim(10).dimensions(), (200, 160), "{name} letterbox trim");
+    }
 }
 
 #[test]

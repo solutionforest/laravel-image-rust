@@ -332,8 +332,13 @@ impl ImageDriver for VipsDriver {
         if width == 0 || height == 0 || (width <= 1 && height <= 1) {
             return None;
         }
-        if width >= src_w || height >= src_h {
+        // Only skip the crop when libvips found nothing to trim on either axis; a border on one
+        // axis only (for example letterbox bars) must still be removed.
+        if width >= src_w && height >= src_h {
             return Some(image.clone());
+        }
+        if left.saturating_add(width) > src_w || top.saturating_add(height) > src_h {
+            return None;
         }
         Some(image::imageops::crop_imm(image, left, top, width, height).to_image())
     }

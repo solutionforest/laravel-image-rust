@@ -500,7 +500,11 @@ fn smart_crop_and_trim_use_libvips_and_keep_the_url_geometry() {
             Arc::clone(driver),
         )
         .expect("decode");
-        assert_eq!(img.trim(10).dimensions(), (200, 160), "{name} letterbox trim");
+        assert_eq!(
+            img.trim(10).dimensions(),
+            (200, 160),
+            "{name} letterbox trim"
+        );
     }
 }
 

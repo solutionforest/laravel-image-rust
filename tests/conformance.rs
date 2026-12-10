@@ -16,7 +16,7 @@ use laravel::storage::{self, Bytes};
 use laravel::testing::prelude::*;
 use laravel_image::{
     Color, DriverKind, Fit, Format, Image, ImageConfig, ImageDriver, ImageServiceProvider,
-    PureRustDriver, Transform, VipsDriver,
+    Position, PureRustDriver, Transform, VipsDriver,
 };
 
 const MIN_PSNR: f64 = 35.0;
@@ -74,6 +74,21 @@ fn raw_icc(bytes: &[u8]) -> Option<Vec<u8>> {
         .into_decoder()
         .ok()?;
     decoder.icc_profile().ok().flatten()
+}
+
+/// A solid-black border around a clearly different inner gradient, for trim conformance.
+fn bordered_rgba(width: u32, height: u32, border: u32) -> RgbaImage {
+    let mut img = RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 255]));
+    let inner_w = width - border * 2;
+    let inner_h = height - border * 2;
+    for y in border..height - border {
+        for x in border..width - border {
+            let r = u8::try_from((x - border) * 255 / inner_w.max(1)).unwrap_or(255);
+            let g = u8::try_from((y - border) * 255 / inner_h.max(1)).unwrap_or(255);
+            img.put_pixel(x, y, image::Rgba([r.max(60), g.max(60), 200, 255]));
+        }
+    }
+    img
 }
 
 /// Encodes a reference PNG through the pure driver.
@@ -421,6 +436,76 @@ fn jpeg_shrink_hint_matches_pure_and_respects_exif_orientation() {
     );
     let score = psnr(&expected.rgba, &actual.rgba);
     assert!(score >= MIN_PSNR, "hinted oriented PSNR {score:.2}");
+}
+
+#[test]
+fn smart_crop_and_trim_use_libvips_and_keep_the_url_geometry() {
+    let (pure, vips) = drivers();
+
+    // pos=smart: both drivers produce exactly the requested cover geometry.
+    let source = source_png(&gradient(320, 240));
+    let pure_img = Image::from_bytes_with_limit_and_hint_and_driver(
+        &source,
+        u64::MAX,
+        None,
+        Arc::clone(&pure),
+    )
+    .expect("pure decode");
+    let vips_img = Image::from_bytes_with_limit_and_hint_and_driver(
+        &source,
+        u64::MAX,
+        None,
+        Arc::clone(&vips),
+    )
+    .expect("vips decode");
+    let pure_cover = pure_img.cover_at(200, 160, Position::Smart);
+    let vips_cover = vips_img.cover_at(200, 160, Position::Smart);
+    assert_eq!(pure_cover.dimensions(), (200, 160), "pure smart cover");
+    assert_eq!(vips_cover.dimensions(), (200, 160), "vips smart cover");
+
+    // trim: a 20 px solid border is removed by both drivers, leaving the inner content box.
+    let bordered = source_png(&bordered_rgba(200, 160, 20));
+    let pure_img = Image::from_bytes_with_limit_and_hint_and_driver(
+        &bordered,
+        u64::MAX,
+        None,
+        Arc::clone(&pure),
+    )
+    .expect("pure decode");
+    let vips_img = Image::from_bytes_with_limit_and_hint_and_driver(
+        &bordered,
+        u64::MAX,
+        None,
+        Arc::clone(&vips),
+    )
+    .expect("vips decode");
+    let pure_trim = pure_img.trim(10);
+    let vips_trim = vips_img.trim(10);
+    assert_eq!(pure_trim.dimensions(), (160, 120), "pure trim");
+    assert_eq!(
+        vips_trim.dimensions(),
+        pure_trim.dimensions(),
+        "libvips find_trim must match the pure trim geometry"
+    );
+
+    // Letterbox bars (border on one axis only) must still be trimmed by both drivers.
+    let mut letterbox = RgbaImage::from_pixel(200, 200, image::Rgba([0, 0, 0, 255]));
+    image::imageops::replace(&mut letterbox, &bordered_rgba(200, 160, 0), 0, 20);
+    let letterbox = source_png(&letterbox);
+    for (name, driver) in [("pure", &pure), ("vips", &vips)] {
+        let img = Image::from_bytes_with_limit_and_hint_and_driver(
+            &letterbox,
+            u64::MAX,
+            None,
+            Arc::clone(driver),
+        )
+        .expect("decode");
+        assert_eq!(
+            img.trim(10).dimensions(),
+            (200, 160),
+            "{name} letterbox trim"
+        );
+    }
 }
 
 #[test]

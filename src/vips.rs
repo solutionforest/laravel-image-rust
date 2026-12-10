@@ -288,6 +288,60 @@ impl ImageDriver for VipsDriver {
             }
         }
     }
+
+    fn smart_crop(&self, image: &RgbaImage, width: u32, height: u32) -> Option<RgbaImage> {
+        // `cover` guarantees the resized image is at least the target in both axes, so
+        // `smartcrop` always has a window to pick. Any failure falls back to the in-tree focal
+        // point rather than returning a broken derivative.
+        let source = rgba_to_vips(image).ok()?;
+        let cropped = ops::smartcrop(
+            &source,
+            i32::try_from(width).ok()?,
+            i32::try_from(height).ok()?,
+        )
+        .ok()?;
+        to_rgba(&cropped).ok()
+    }
+
+    fn trim(&self, image: &RgbaImage, tolerance: u8) -> Option<RgbaImage> {
+        let source = rgba_to_vips(image).ok()?;
+        // libvips' default `find_trim` background is white; use the top-left pixel like the pure
+        // scanner so any uniform border colour is trimmed.
+        let reference = image.get_pixel(0, 0).0;
+        let options = ops::FindTrimOptions {
+            threshold: vips_trim_threshold(tolerance),
+            background: reference
+                .iter()
+                .map(|&channel| f64::from(channel))
+                .collect(),
+            ..ops::FindTrimOptions::default()
+        };
+        let (left, top, width, height) = ops::find_trim_with_opts(&source, &options).ok()?;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let (src_w, src_h) = image.dimensions();
+        let (left, top) = (
+            u32::try_from(left.max(0)).ok()?,
+            u32::try_from(top.max(0)).ok()?,
+        );
+        let width = u32::try_from(width).unwrap_or(0);
+        let height = u32::try_from(height).unwrap_or(0);
+        // A degenerate box means libvips saw the whole image as background; keep the source so a
+        // fully uniform image (for example a 1x1 transparent icon) never collapses to nothing.
+        if width == 0 || height == 0 || (width <= 1 && height <= 1) {
+            return None;
+        }
+        // Only skip the crop when libvips found nothing to trim on either axis; a border on one
+        // axis only (for example letterbox bars) must still be removed.
+        if width >= src_w && height >= src_h {
+            return Some(image.clone());
+        }
+        if left.saturating_add(width) > src_w || top.saturating_add(height) > src_h {
+            return None;
+        }
+        Some(image::imageops::crop_imm(image, left, top, width, height).to_image())
+    }
 }
 
 /// Detects the source format using the shared header sniffer, rejecting anything the crate does
@@ -400,6 +454,38 @@ fn to_rgba(image: &VipsImage) -> Result<RgbaImage, Error> {
     };
 
     buffer_to_rgba(&rgba)
+}
+
+/// Builds a libvips image from an RGBA buffer without altering pixel values.
+///
+/// The interpretation is set to sRGB so libvips' smart-crop attention and trim background
+/// detection operate on the same colour model as the source.
+fn rgba_to_vips(image: &RgbaImage) -> Result<VipsImage, Error> {
+    let (width, height) = image.dimensions();
+    let source = VipsImage::new_from_memory_copy(
+        image.as_raw(),
+        i32::try_from(width).unwrap_or(i32::MAX),
+        i32::try_from(height).unwrap_or(i32::MAX),
+        4,
+        BandFormat::Uchar,
+    )
+    .map_err(|error| Error::Encode(format!("libvips memory image: {error:?}")))?;
+    let options = ops::CopyOptions {
+        width: i32::try_from(width).unwrap_or(i32::MAX),
+        height: i32::try_from(height).unwrap_or(i32::MAX),
+        bands: 4,
+        interpretation: ops::Interpretation::Srgb,
+        ..ops::CopyOptions::default()
+    };
+    ops::copy_with_opts(&source, &options)
+        .map_err(|error| Error::Encode(format!("libvips copy: {error:?}")))
+}
+
+/// Maps the URL `trim` tolerance (`1..=100`) onto libvips' absolute per-pixel `find_trim`
+/// threshold, matching the scaling the pure driver applies.
+fn vips_trim_threshold(tolerance: u8) -> f64 {
+    let scaled = u16::from(tolerance.min(100)) * 255 / 100;
+    f64::from(scaled)
 }
 
 fn buffer_to_rgba(image: &VipsImage) -> Result<RgbaImage, Error> {

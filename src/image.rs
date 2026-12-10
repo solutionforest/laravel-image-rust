@@ -632,6 +632,15 @@ impl Image {
             resize_rgba(&self.rgba, scaled_w, scaled_h)
         };
 
+        // `pos=smart` uses the driver's native smart-crop when it has one (libvips attention);
+        // otherwise it falls back to the shared in-tree saliency focal point below.
+        if position == Position::Smart
+            && let Some(cropped) = self.driver.smart_crop(&resized, dst_w, dst_h)
+        {
+            self.rgba = cropped;
+            return self;
+        }
+
         let (fx, fy) = if position == Position::Smart {
             smart_focal(&resized)
         } else {
@@ -699,7 +708,13 @@ impl Image {
     /// unchanged so a 1×1 transparent icon never collapses to nothing.
     #[must_use]
     pub fn trim(mut self, tolerance: u8) -> Self {
-        self.rgba = trim_rgba(&self.rgba, tolerance);
+        // Drivers with a native trim (libvips `find_trim`) handle it themselves; the pure driver
+        // keeps the shared in-tree edge scanner.
+        let trimmed = self
+            .driver
+            .trim(&self.rgba, tolerance)
+            .unwrap_or_else(|| trim_rgba(&self.rgba, tolerance));
+        self.rgba = trimmed;
         self
     }
 

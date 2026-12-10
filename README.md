@@ -259,7 +259,9 @@ use laravel_image::{AutoQuality, Fit, Image, Position, Transform};
 // Perceptual auto-quality: the smallest quality meeting the tier's SSIMULACRA2 target.
 let t = Transform::new().width(800).fit(Fit::Cover).auto_quality(AutoQuality::Eco);
 
-// Smart attention crop and auto-trim run before the resize/cover step.
+// Smart attention crop and auto-trim run before the resize/cover step. With the libvips driver
+// (IMAGE_DRIVER=vips) they use libvips' native smartcrop (attention) and find_trim; the pure
+// driver uses the in-tree saliency focal point and edge scanner.
 let smart = Transform::new().width(400).height(400).fit(Fit::Cover).position(Position::Smart);
 let trimmed = Transform::new().width(300).trim(25);
 
@@ -491,6 +493,52 @@ Cold cache-miss path for a 6 MP JPEG (3000×2000, 1.79 MiB) on an Apple M3 Max w
 - **Warm requests** are served from the derivative cache and never touch a driver.
 
 Reproduce with `cargo run --release --example bench` (pure) and `cargo run --release --example bench --features vips` (adds the libvips rows). The sections below keep the full history and per-change numbers.
+
+### Compression benchmark (`q=auto*`, PNG, JPEG/WebP/AVIF)
+
+Generated deterministically by [`examples/compression_bench.rs`](examples/compression_bench.rs) from a
+3-image synthetic corpus (a 6 MP photo, a 1440×900 UI screenshot, and a 512×512 transparent icon).
+No third-party images are used, so the corpus is reproducible and licence-clean. Quality is
+**SSIMULACRA2** of the output against the source (0–100), measured after compositing both onto white
+so a flattened format (JPEG) compares fairly with alpha-carrying ones. `q=auto*` rows use WebP.
+
+| Image | Variant | Size (KB) | SSIMULACRA2 |
+| --- | --- | ---: | ---: |
+| 6 MP photo | PNG lossless | 5107.9 | 100.0 |
+| 6 MP photo | PNG q=80 | 3342.5 | 64.8 |
+| 6 MP photo | JPEG q=85 | 324.8 | 84.8 |
+| 6 MP photo | WebP q=85 | 72.1 | 77.6 |
+| 6 MP photo | AVIF q=85 | 66.4 | 81.1 |
+| 6 MP photo | WebP q=auto:eco | 48.0 | 70.4 |
+| 6 MP photo | WebP q=auto | 78.7 | 79.0 |
+| 6 MP photo | WebP q=auto:best | 78.7 | 79.0 |
+| UI screenshot | PNG lossless | 27.9 | 100.0 |
+| UI screenshot | PNG q=80 | 7.3 | 90.7 |
+| UI screenshot | JPEG q=85 | 79.0 | 89.8 |
+| UI screenshot | WebP q=85 | 6.3 | 88.2 |
+| UI screenshot | AVIF q=85 | 5.8 | 88.4 |
+| UI screenshot | WebP q=auto:eco | 5.6 | 73.3 |
+| UI screenshot | WebP q=auto | 6.1 | 82.9 |
+| UI screenshot | WebP q=auto:best | 7.4 | 88.6 |
+| transparent icon | PNG lossless | 31.7 | 100.0 |
+| transparent icon | PNG q=80 | 4.8 | 76.2 |
+| transparent icon | JPEG q=85 | 15.2 | 85.5 |
+| transparent icon | WebP q=85 | 9.0 | 86.6 |
+| transparent icon | AVIF q=85 | 10.5 | 85.1 |
+| transparent icon | WebP q=auto:eco | 7.2 | 74.5 |
+| transparent icon | WebP q=auto | 8.0 | 82.7 |
+| transparent icon | WebP q=auto:best | 9.1 | 86.7 |
+
+Reproduce with:
+
+```sh
+cargo run --release --example compression_bench --features "webp-lossy vips"
+```
+
+`webp-lossy` makes the WebP and `q=auto*` rows lossy. `vips` is used only to decode the AVIF output
+for scoring, because the pure `image` crate cannot decode AVIF; without it the AVIF quality is
+printed as `n/a`. Encoding stays on the default pure driver. Sizes are deterministic for the pinned
+codec versions on the same build.
 
 ### Pure-Rust driver history
 

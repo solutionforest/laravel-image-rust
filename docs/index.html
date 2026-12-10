@@ -123,7 +123,7 @@ let t = Transform::new().width(800).auto_quality(AutoQuality::Eco);</code></pre>
         </article>
         <article>
           <h3>Quantized PNG &amp; smart crop</h3>
-          <p>Lossy PNG (<code>q &lt; 100</code>) is palette-quantized with Floyd&ndash;Steinberg dithering and per-entry alpha, then compressed with best DEFLATE and adaptive filtering. <code>pos=smart</code> chooses a saliency focal point and <code>trim</code> removes a uniform border before resizing.</p>
+          <p>PNG is palette-quantized only when <code>q</code> is set below 100 (or <code>q=auto*</code>), with Floyd&ndash;Steinberg dithering and per-entry alpha, then compressed with best DEFLATE and adaptive filtering. <code>pos=smart</code> chooses a saliency focal point and <code>trim</code> removes a uniform border before resizing.</p>
         </article>
         <article>
           <h3>CDN tags &amp; ThumbHash</h3>

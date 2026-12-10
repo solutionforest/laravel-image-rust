@@ -263,8 +263,9 @@ let t = Transform::new().width(800).fit(Fit::Cover).auto_quality(AutoQuality::Ec
 let smart = Transform::new().width(400).height(400).fit(Fit::Cover).position(Position::Smart);
 let trimmed = Transform::new().width(300).trim(25);
 
-// Lossy PNG (q < 100) is palette-quantized with Floyd–Steinberg dithering and per-entry alpha,
-// then encoded with best DEFLATE + adaptive filtering; q=100 stays 32-bit lossless (and keeps ICC).
+// PNG is palette-quantized (Floyd–Steinberg dithering, per-entry alpha, best DEFLATE + adaptive
+// filtering) only when a quality below 100 is requested: q=1..99 or q=auto* in the URL, or
+// .quality()/encode() in code. Without one, and at q=100, PNG stays 32-bit lossless (and keeps ICC).
 let thumbnail = Image::from_bytes(&png)?.quality(80).to_bytes()?;
 
 // ThumbHash LQIP: ~25 bytes, Base64, and a ready-to-use blurred data URI.

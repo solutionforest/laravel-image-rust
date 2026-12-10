@@ -254,6 +254,8 @@ pub struct Image {
     rgba: RgbaImage,
     format: Format,
     quality: u8,
+    /// Whether `quality`/`optimize` was called; PNG output stays lossless until then.
+    quality_set: bool,
     driver: Arc<dyn ImageDriver>,
     /// ICC colour profile carried from the source, preserved through transforms by default.
     icc_profile: Option<Vec<u8>>,
@@ -266,6 +268,7 @@ impl fmt::Debug for Image {
             .field("height", &self.rgba.height())
             .field("format", &self.format)
             .field("quality", &self.quality)
+            .field("quality_set", &self.quality_set)
             .field("driver", &self.driver)
             .field(
                 "icc_profile_bytes",
@@ -291,6 +294,7 @@ impl Image {
             rgba: RgbaImage::from_pixel(w, h, color.to_rgba()),
             format: Format::Png,
             quality: DEFAULT_QUALITY,
+            quality_set: false,
             driver: Arc::new(PureRustDriver),
             icc_profile: None,
         }
@@ -303,6 +307,7 @@ impl Image {
             rgba,
             format,
             quality: DEFAULT_QUALITY,
+            quality_set: false,
             driver: Arc::new(PureRustDriver),
             icc_profile: None,
         }
@@ -378,6 +383,7 @@ impl Image {
             rgba: decoded.rgba,
             format: decoded.format,
             quality: DEFAULT_QUALITY,
+            quality_set: false,
             driver,
             icc_profile: decoded.icc_profile,
         })
@@ -398,6 +404,7 @@ impl Image {
             rgba: decoded.rgba,
             format: decoded.format,
             quality: DEFAULT_QUALITY,
+            quality_set: false,
             driver,
             icc_profile: decoded.icc_profile,
         })
@@ -966,7 +973,19 @@ impl Image {
     #[must_use]
     pub fn quality(mut self, quality: u8) -> Self {
         self.quality = quality.clamp(1, 100);
+        self.quality_set = true;
         self
+    }
+
+    /// Quality used by `to_bytes`/`save`/`store*` for `format`. PNG stays lossless
+    /// (quality 100) unless [`Image::quality`] or [`Image::optimize`] was called, so the
+    /// default quality never turns an existing PNG pipeline into a lossy palette PNG.
+    const fn quality_for(&self, format: Format) -> u8 {
+        if matches!(format, Format::Png) && !self.quality_set {
+            100
+        } else {
+            self.quality
+        }
     }
 
     /// Shortcut to select output `format` and `quality` (Laravel `optimize`).
@@ -974,6 +993,7 @@ impl Image {
     pub fn optimize(mut self, format: Format, quality: u8) -> Self {
         self.format = format;
         self.quality = quality.clamp(1, 100);
+        self.quality_set = true;
         self
     }
 
@@ -1059,7 +1079,7 @@ impl Image {
     ///
     /// Returns [`Error::Encode`] if encoding fails.
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
-        self.encode(self.format, self.quality)
+        self.encode(self.format, self.quality_for(self.format))
     }
 
     /// Encodes the image as a Base64 string.
@@ -1150,7 +1170,7 @@ impl Image {
             .to_str()
             .and_then(Format::from_path)
             .unwrap_or(self.format);
-        let bytes = self.encode(format, self.quality)?;
+        let bytes = self.encode(format, self.quality_for(format))?;
         std::fs::write(path_ref, bytes).map_err(|e| Error::Io(e.to_string()))
     }
 
@@ -1181,7 +1201,7 @@ impl Image {
         disk: Option<&str>,
     ) -> laravel::Result<String> {
         let format = Format::from_path(name).unwrap_or(self.format);
-        let bytes = self.encode(format, self.quality)?;
+        let bytes = self.encode(format, self.quality_for(format))?;
         let full_path = join_storage_path(directory, name);
         let handle = crate::route::resolve_disk(disk)?;
         handle.put(&full_path, Bytes::from(bytes)).await?;
@@ -1219,7 +1239,7 @@ impl Image {
         disk: Option<&str>,
     ) -> laravel::Result<String> {
         let format = Format::from_path(name).unwrap_or(self.format);
-        let bytes = self.encode(format, self.quality)?;
+        let bytes = self.encode(format, self.quality_for(format))?;
         let full_path = join_storage_path(directory, name);
         let handle = storage::disk(disk.unwrap_or("public"))?;
         handle.put(&full_path, Bytes::from(bytes)).await?;

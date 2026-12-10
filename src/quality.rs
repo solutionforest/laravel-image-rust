@@ -76,7 +76,8 @@ const MIN_PROBE_QUALITY: u8 = 10;
 const MAX_PROBE_QUALITY: u8 = 92;
 
 /// Runs the bounded binary search and returns the encoded bytes of the smallest
-/// quality meeting `target`, or the smallest probe seen when none reaches it.
+/// quality meeting `target`. When no probe reaches it, the highest-quality probe
+/// is returned so a demanding tier never degrades to the lowest quality.
 ///
 /// `encode` is called at most [`MAX_PROBES`] times. Failed probe decodes are
 /// treated as a score of zero so the search keeps making progress.
@@ -87,7 +88,7 @@ where
     let mut low = u32::from(MIN_PROBE_QUALITY);
     let mut high = u32::from(MAX_PROBE_QUALITY);
     let mut best: Option<Vec<u8>> = None;
-    let mut smallest: Option<Vec<u8>> = None;
+    let mut fallback: Option<(u8, Vec<u8>)> = None;
 
     for _ in 0..MAX_PROBES {
         if low > high {
@@ -95,21 +96,18 @@ where
         }
         let mid = u8::try_from(low.midpoint(high)).unwrap_or(MAX_PROBE_QUALITY);
         let bytes = encode(mid)?;
-        if smallest
-            .as_ref()
-            .is_none_or(|current| bytes.len() < current.len())
-        {
-            smallest = Some(bytes.clone());
-        }
         if probe_score(source, &bytes) >= target {
             best = Some(bytes);
             high = u32::from(mid).saturating_sub(1);
         } else {
+            if fallback.as_ref().is_none_or(|(quality, _)| mid > *quality) {
+                fallback = Some((mid, bytes));
+            }
             low = u32::from(mid) + 1;
         }
     }
 
-    best.or(smallest)
+    best.or_else(|| fallback.map(|(_, bytes)| bytes))
         .ok_or_else(|| Error::Encode("auto-quality search produced no encode".to_owned()))
 }
 
@@ -149,4 +147,22 @@ fn probe_score(source: &RgbaImage, encoded: &[u8]) -> f64 {
 #[must_use]
 pub(crate) const fn supports_search(format: Format) -> bool {
     matches!(format, Format::Jpeg | Format::Webp | Format::Avif)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreachable_target_returns_the_highest_probe() {
+        let source = RgbaImage::new(8, 8);
+        let mut probes = Vec::new();
+        let bytes = search(&source, 101.0, |quality| {
+            probes.push(quality);
+            Ok(vec![quality])
+        })
+        .unwrap();
+        let highest = probes.iter().copied().max().unwrap();
+        assert_eq!(bytes, vec![highest], "probes: {probes:?}");
+    }
 }

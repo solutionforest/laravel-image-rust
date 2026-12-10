@@ -353,6 +353,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
     let vary_accept = matches!(transform.output_format(), Some(OutputFormat::Auto));
     let output_format = transform.resolve_format(&path, accept, config.format);
     let output_quality = transform.output_quality().unwrap_or(config.quality);
+    let explicit_quality = transform.output_quality().is_some();
     let auto_quality = transform.auto_quality_mode();
     let quality_key = auto_quality.map_or_else(
         || output_quality.to_string(),
@@ -625,10 +626,15 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
                     driver,
                 )?;
                 let processed = transform_clone.apply_with_limit(image, max_pixels)?;
-                auto_quality.map_or_else(
-                    || processed.encode_with_icc(serve_format, output_quality, !strip_icc),
-                    |auto| processed.encode_auto(serve_format, auto, !strip_icc),
-                )
+                match auto_quality {
+                    Some(auto) => processed.encode_auto(serve_format, auto, !strip_icc),
+                    // PNG is palette-quantized only when the URL asks for it (q=1..99 or
+                    // q=auto*); the configured default quality never makes PNG lossy.
+                    None if serve_format == Format::Png && !explicit_quality => {
+                        processed.encode_with_icc(serve_format, 100, !strip_icc)
+                    }
+                    None => processed.encode_with_icc(serve_format, output_quality, !strip_icc),
+                }
             }
         }
     })

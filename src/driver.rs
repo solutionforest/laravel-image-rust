@@ -106,6 +106,27 @@ pub trait ImageDriver: fmt::Debug + Send + Sync {
         self.encode(image, format, quality)
     }
 
+    /// Encodes progressive JPEG or interlaced PNG output.
+    ///
+    /// Drivers that cannot emit progressive output keep this default, which reports an
+    /// unsupported-format error instead of silently producing baseline output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnsupportedFormat`] when unsupported, or [`Error::Encode`] on failure.
+    fn encode_progressive(
+        &self,
+        image: &RgbaImage,
+        format: Format,
+        quality: u8,
+        icc: Option<&[u8]>,
+    ) -> Result<Vec<u8>, Error> {
+        let _ = (image, format, quality, icc);
+        Err(Error::UnsupportedFormat(
+            "progressive output requires the libvips driver (IMAGE_DRIVER=vips)".to_owned(),
+        ))
+    }
+
     /// Picks a `width` x `height` crop of `image` using a content-aware saliency strategy
     /// (`pos=smart`).
     ///

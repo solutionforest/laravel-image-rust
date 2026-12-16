@@ -195,98 +195,17 @@ impl ImageDriver for VipsDriver {
         quality: u8,
         icc: Option<&[u8]>,
     ) -> Result<Vec<u8>, Error> {
-        // GIF and BMP are not exposed by the generated libvips savers; keep the shared behaviour.
-        let (width, height) = image.dimensions();
-        let raw = image.as_raw();
+        encode_vips(image, format, quality, icc, false)
+    }
 
-        let source = match format {
-            Format::Jpeg | Format::Png | Format::Webp | Format::Avif => {
-                VipsImage::new_from_memory_copy(
-                    raw,
-                    i32::try_from(width).unwrap_or(i32::MAX),
-                    i32::try_from(height).unwrap_or(i32::MAX),
-                    4,
-                    BandFormat::Uchar,
-                )
-                .map_err(|error| Error::Encode(format!("libvips memory image: {error:?}")))?
-            }
-            Format::Gif | Format::Bmp => {
-                return PureRustDriver.encode_with_icc(image, format, quality, icc);
-            }
-        };
-
-        let profile = ProfileFile::create(icc);
-        let profile_path = profile.path_string();
-        let keep = if profile_path.is_some() {
-            ForeignKeep::Icc
-        } else {
-            ForeignKeep::None
-        };
-        let q = i32::from(quality.clamp(1, 100));
-
-        match format {
-            Format::Jpeg => {
-                let options = ops::JpegsaveBufferOptions {
-                    q,
-                    keep,
-                    profile: profile_path,
-                    ..ops::JpegsaveBufferOptions::default()
-                };
-                ops::jpegsave_buffer_with_opts(&source, &options)
-                    .map_err(|error| encode_error("jpegsave_buffer", &error))
-            }
-            Format::Png => {
-                let options = ops::PngsaveBufferOptions {
-                    keep,
-                    profile: profile_path,
-                    ..ops::PngsaveBufferOptions::default()
-                };
-                ops::pngsave_buffer_with_opts(&source, &options)
-                    .map_err(|error| encode_error("pngsave_buffer", &error))
-            }
-            Format::Webp => {
-                // Mirror the pure driver: lossy WebP is only produced when the `webp-lossy`
-                // feature is enabled and the quality is below 100; otherwise both drivers encode
-                // losslessly so the same URL yields equivalent pixels.
-                let lossy = cfg!(feature = "webp-lossy") && q < 100;
-                let options = ops::WebpsaveBufferOptions {
-                    q: if lossy { q } else { 100 },
-                    lossless: !lossy,
-                    // Lossless WebP's default effort makes on-the-fly encoding very slow; effort
-                    // only affects compression ratio, never the decoded pixels.
-                    effort: if lossy { 4 } else { 0 },
-                    keep,
-                    profile: profile_path,
-                    ..ops::WebpsaveBufferOptions::default()
-                };
-                ops::webpsave_buffer_with_opts(&source, &options)
-                    .map_err(|error| encode_error("webpsave_buffer", &error))
-            }
-            Format::Avif => {
-                // `IMAGE_AVIF_SPEED` (0 = best .. 10 = fastest) controls the pure encoder; map it to
-                // libheif's effort (high effort is very slow for little size gain).
-                let speed = crate::driver::avif_speed();
-                let effort = i32::from((10_u8.saturating_sub(speed)) / 2);
-                let options = ops::HeifsaveBufferOptions {
-                    q,
-                    bitdepth: 8,
-                    compression: ForeignHeifCompression::Av1,
-                    effort,
-                    keep,
-                    profile: profile_path,
-                    ..ops::HeifsaveBufferOptions::default()
-                };
-                // libheif (AV1) is an optional libvips dependency; fall back to the pure AVIF
-                // encoder when the system library was built without it.
-                ops::heifsave_buffer_with_opts(&source, &options).map_or_else(
-                    |_error| PureRustDriver.encode_with_icc(image, format, quality, icc),
-                    Ok,
-                )
-            }
-            Format::Gif | Format::Bmp => {
-                PureRustDriver.encode_with_icc(image, format, quality, icc)
-            }
-        }
+    fn encode_progressive(
+        &self,
+        image: &RgbaImage,
+        format: Format,
+        quality: u8,
+        icc: Option<&[u8]>,
+    ) -> Result<Vec<u8>, Error> {
+        encode_vips(image, format, quality, icc, true)
     }
 
     fn smart_crop(&self, image: &RgbaImage, width: u32, height: u32) -> Option<RgbaImage> {
@@ -341,6 +260,108 @@ impl ImageDriver for VipsDriver {
             return None;
         }
         Some(image::imageops::crop_imm(image, left, top, width, height).to_image())
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn encode_vips(
+    image: &RgbaImage,
+    format: Format,
+    quality: u8,
+    icc: Option<&[u8]>,
+    progressive: bool,
+) -> Result<Vec<u8>, Error> {
+    // GIF and BMP are not exposed by the generated libvips savers; keep the shared behaviour.
+    let (width, height) = image.dimensions();
+    let raw = image.as_raw();
+
+    let source = match format {
+        Format::Jpeg | Format::Png | Format::Webp | Format::Avif => {
+            VipsImage::new_from_memory_copy(
+                raw,
+                i32::try_from(width).unwrap_or(i32::MAX),
+                i32::try_from(height).unwrap_or(i32::MAX),
+                4,
+                BandFormat::Uchar,
+            )
+            .map_err(|error| Error::Encode(format!("libvips memory image: {error:?}")))?
+        }
+        Format::Gif | Format::Bmp => {
+            return PureRustDriver.encode_with_icc(image, format, quality, icc);
+        }
+    };
+
+    let profile = ProfileFile::create(icc);
+    let profile_path = profile.path_string();
+    let keep = if profile_path.is_some() {
+        ForeignKeep::Icc
+    } else {
+        ForeignKeep::None
+    };
+    let q = i32::from(quality.clamp(1, 100));
+
+    match format {
+        Format::Jpeg => {
+            let options = ops::JpegsaveBufferOptions {
+                q,
+                keep,
+                profile: profile_path,
+                interlace: progressive,
+                ..ops::JpegsaveBufferOptions::default()
+            };
+            ops::jpegsave_buffer_with_opts(&source, &options)
+                .map_err(|error| encode_error("jpegsave_buffer", &error))
+        }
+        Format::Png => {
+            let options = ops::PngsaveBufferOptions {
+                keep,
+                profile: profile_path,
+                interlace: progressive,
+                ..ops::PngsaveBufferOptions::default()
+            };
+            ops::pngsave_buffer_with_opts(&source, &options)
+                .map_err(|error| encode_error("pngsave_buffer", &error))
+        }
+        Format::Webp => {
+            // Mirror the pure driver: lossy WebP is only produced when the `webp-lossy`
+            // feature is enabled and the quality is below 100; otherwise both drivers encode
+            // losslessly so the same URL yields equivalent pixels.
+            let lossy = cfg!(feature = "webp-lossy") && q < 100;
+            let options = ops::WebpsaveBufferOptions {
+                q: if lossy { q } else { 100 },
+                lossless: !lossy,
+                // Lossless WebP's default effort makes on-the-fly encoding very slow; effort
+                // only affects compression ratio, never the decoded pixels.
+                effort: if lossy { 4 } else { 0 },
+                keep,
+                profile: profile_path,
+                ..ops::WebpsaveBufferOptions::default()
+            };
+            ops::webpsave_buffer_with_opts(&source, &options)
+                .map_err(|error| encode_error("webpsave_buffer", &error))
+        }
+        Format::Avif => {
+            // `IMAGE_AVIF_SPEED` (0 = best .. 10 = fastest) controls the pure encoder; map it to
+            // libheif's effort (high effort is very slow for little size gain).
+            let speed = crate::driver::avif_speed();
+            let effort = i32::from((10_u8.saturating_sub(speed)) / 2);
+            let options = ops::HeifsaveBufferOptions {
+                q,
+                bitdepth: 8,
+                compression: ForeignHeifCompression::Av1,
+                effort,
+                keep,
+                profile: profile_path,
+                ..ops::HeifsaveBufferOptions::default()
+            };
+            // libheif (AV1) is an optional libvips dependency; fall back to the pure AVIF
+            // encoder when the system library was built without it.
+            ops::heifsave_buffer_with_opts(&source, &options).map_or_else(
+                |_error| PureRustDriver.encode_with_icc(image, format, quality, icc),
+                Ok,
+            )
+        }
+        Format::Gif | Format::Bmp => PureRustDriver.encode_with_icc(image, format, quality, icc),
     }
 }
 

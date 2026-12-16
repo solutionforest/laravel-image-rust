@@ -230,6 +230,7 @@ flowchart LR
 | `anim` | `first` | Explicitly flatten an animated GIF/WebP to its first frame. Without it, identity requests serve the animated original verbatim and GIF→GIF resizes keep every frame |
 | `p` | a name from `IMAGE_PRESETS` | Expands the named preset first; explicit params override it |
 | `exp` | positive unix timestamp | Optional expiry bound into the HMAC; `403` once passed |
+| `progressive` | `true` or `false` | Enable progressive JPEG or interlaced PNG output (requires `IMAGE_DRIVER=vips`; pure driver returns 400) |
 | `border` | `<width>[,<color>]` | Draw a solid border (`1..=1000` px) in a hex/`transparent` color (default white) around the output |
 | `radius` | `0..=1000` | Round the output corners with an anti-aliased alpha mask |
 | `pad` | `<all>` or `<v>,<h>` or `<t>,<r>,<b>,<l>` | Expand the canvas around the output using the `bg` color (default transparent) |
@@ -331,7 +332,7 @@ All settings load automatically from environment variables via Laravel Rust's `S
 - The pure-Rust AVIF encoder cannot embed an ICC profile. When `fm=auto` (including presets and the default `IMAGE_FORMAT`) resolves to AVIF while `icc` is kept and the source carries a non-sRGB profile (Display P3, Adobe RGB, …), the route serves WebP instead so colours are preserved. An explicit `fm=avif` is still honoured and drops the profile (documented limitation); `icc=strip` makes AVIF safe.
 - Animated GIF and WebP sources are resized frame-by-frame. Rust re-encodes animated WebP sources as animated GIF because its pure WebP encoder is single-frame; use `anim=first` to flatten instead.
 
-> **Progressive JPEG / interlaced PNG:** not supported. Neither the pure-Rust `image` encoders nor the current libvips driver expose a progressive/interlace option, so no `IMAGE_PROGRESSIVE` is offered. Implement a custom `ImageDriver` if you need it.
+> **Progressive JPEG / interlaced PNG:** supported with `progressive=true` when the optional libvips driver is active (`--features vips` + `IMAGE_DRIVER=vips`). The default pure driver has no progressive encoder and returns a clear `400` (`UnsupportedFormat`).
 
 ---
 

@@ -922,6 +922,20 @@ fn remote_source_query_encoding_round_trips() {
 }
 
 #[test]
+fn progressive_query_and_driver_support() {
+    let transform = Transform::new().progressive(true);
+    assert_eq!(transform.query(), "progressive=true");
+    let (parsed, _) = Transform::parse("progressive=true").unwrap();
+    assert!(parsed.is_progressive());
+    assert_eq!(parsed.query(), "progressive=true");
+    let img = Image::create_with_color(4, 4, Color::rgb(1, 2, 3));
+    assert!(matches!(
+        img.encode_with_options(Format::Jpeg, 80, true, true),
+        Err(Error::UnsupportedFormat(_))
+    ));
+}
+
+#[test]
 fn border_radius_pad_and_overlay_query_contract() {
     let transform = Transform::new()
         .width(10)

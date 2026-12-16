@@ -673,6 +673,16 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         )
         .into());
     }
+    let progressive = transform.is_progressive();
+    if progressive
+        && (!matches!(serve_format, Format::Jpeg | Format::Png)
+            || !matches!(job, Job::Normal | Job::Passthrough))
+    {
+        return Err(Error::UnsupportedFormat(
+            "progressive applies to static JPEG/PNG output only".to_owned(),
+        )
+        .into());
+    }
     let overlay_bytes = if let Some((overlay_path, ..)) = &overlay_asset {
         Some(source.get(overlay_path).await.map_err(map_storage_error)?)
     } else {
@@ -715,13 +725,23 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
                     processed = processed.place(&overlay_image, *position, *x, *y, *opacity);
                 }
                 match auto_quality {
-                    Some(auto) => processed.encode_auto(serve_format, auto, !strip_icc),
+                    Some(auto) => processed.encode_auto_with_options(
+                        serve_format,
+                        auto,
+                        !strip_icc,
+                        progressive,
+                    ),
                     // PNG is palette-quantized only when the URL asks for it (q=1..99 or
                     // q=auto*); the configured default quality never makes PNG lossy.
                     None if serve_format == Format::Png && !explicit_quality => {
-                        processed.encode_with_icc(serve_format, 100, !strip_icc)
+                        processed.encode_with_options(serve_format, 100, !strip_icc, progressive)
                     }
-                    None => processed.encode_with_icc(serve_format, output_quality, !strip_icc),
+                    None => processed.encode_with_options(
+                        serve_format,
+                        output_quality,
+                        !strip_icc,
+                        progressive,
+                    ),
                 }
             }
         }

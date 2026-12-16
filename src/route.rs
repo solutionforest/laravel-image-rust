@@ -15,6 +15,7 @@ use crate::format::{Format, OutputFormat};
 use crate::icc::SourceIcc;
 use crate::image::{Image, hex_prefix};
 use crate::memcache;
+use crate::metrics;
 use crate::transform::{
     AnimationMode, MetadataMode, Transform, normalize_path, sign, valid_preset_name, verify,
 };
@@ -345,7 +346,20 @@ pub fn srcset_dpr(
 ///
 /// Returns status-mapped [`Error`] (`400`, `403`, `404`, `422`) or storage errors.
 #[allow(clippy::too_many_lines)]
-pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel::Result<Response> {
+pub async fn show(params: Params<String>, request: Request) -> laravel::Result<Response> {
+    metrics::record_request();
+    let result = show_inner(params, request).await;
+    if result.is_err() {
+        metrics::record_error();
+    }
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+async fn show_inner(
+    Params(raw_path): Params<String>,
+    request: Request,
+) -> laravel::Result<Response> {
     let config = laravel::config().section::<ImageConfig>().clone();
     let path = normalize_path(&raw_path)?.to_owned();
 
@@ -475,6 +489,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         return Ok(response);
     }
 
+    metrics::record_cache_miss();
     let _flight_guard = acquire_flight(&key_hash).await;
     // A concurrent winner may have written the alias and derivative while we waited.
     if let Some(alias) = load_alias(&cache, mem_limit, &alias_path).await
@@ -757,6 +772,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
     .await
     .map_err(|e| Error::Encode(format!("image worker panicked: {e}")))??;
 
+    metrics::record_transform();
     let bytes = Bytes::from(encoded);
     if serve_hash != key_hash {
         store_alias(&cache, mem_limit, &alias_path, &served_alias).await;
@@ -800,6 +816,7 @@ fn cached_response(
     vary_hints: bool,
     cache_tags: Option<&str>,
 ) -> Response {
+    metrics::record_bytes(bytes.len());
     ImageResponse::from_bytes(bytes, format)
         .with_weak_etag(key_hash)
         .max_age(max_age)
@@ -1011,6 +1028,7 @@ async fn serve_from_cache(
         alias.format.extension()
     );
     if let Some(cached) = memcache::get(mem_limit, &cache_file) {
+        metrics::record_cache_hit();
         return Some(cached_response(
             cached,
             alias.format,
@@ -1024,6 +1042,7 @@ async fn serve_from_cache(
     }
     if let Ok(cached) = cache.get(&cache_file).await {
         memcache::put(mem_limit, &cache_file, cached.clone());
+        metrics::record_cache_hit();
         return Some(cached_response(
             cached,
             alias.format,

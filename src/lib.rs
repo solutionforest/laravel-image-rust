@@ -139,6 +139,9 @@ pub struct ImageConfig {
     /// (`IMAGE_CACHE_TAGS`, default false). The tag is `img,img:<sha256-prefix-of-path>`.
     #[env("IMAGE_CACHE_TAGS", default = false)]
     pub cache_tags: bool,
+    /// Responsive width breakpoints used by `w=auto` (`IMAGE_AUTO_WIDTHS`, comma separated).
+    #[env("IMAGE_AUTO_WIDTHS", separator = ",")]
+    pub auto_widths: Vec<String>,
 }
 
 impl fmt::Debug for ImageConfig {
@@ -162,6 +165,7 @@ impl fmt::Debug for ImageConfig {
             .field("max_frames", &self.max_frames)
             .field("driver", &self.driver)
             .field("cache_tags", &self.cache_tags)
+            .field("auto_widths", &self.auto_widths)
             .finish()
     }
 }
@@ -213,6 +217,20 @@ impl ImageConfig {
             return Err(Error::InvalidConfig(
                 "IMAGE_CACHE_PATH must be a non-empty relative directory below the disk root",
             ));
+        }
+        for raw in &self.auto_widths {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let width: u32 = raw.parse().map_err(|_| {
+                Error::InvalidConfig("IMAGE_AUTO_WIDTHS values must be positive integers")
+            })?;
+            if width == 0 || width > self.max_dimension {
+                return Err(Error::InvalidConfig(
+                    "IMAGE_AUTO_WIDTHS values must be between 1 and IMAGE_MAX_DIMENSION",
+                ));
+            }
         }
         let presets = self.preset_map()?;
         for name in presets.keys() {

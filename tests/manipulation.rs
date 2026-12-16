@@ -31,6 +31,7 @@ fn default_config() -> ImageConfig {
         max_frames: 200,
         driver: laravel_image::DriverKind::Pure,
         cache_tags: false,
+        auto_widths: Vec::new(),
     }
 }
 
@@ -890,6 +891,18 @@ fn vips_driver_requires_the_feature() {
         assert!(config.validate().is_ok());
         assert!(config.resolve_driver().is_ok());
     }
+}
+
+#[test]
+fn auto_width_query_and_resolution() {
+    let transform = Transform::new().auto_width();
+    assert_eq!(transform.query(), "w=auto");
+    let (parsed, _) = Transform::parse("w=auto").unwrap();
+    assert!(parsed.is_auto_width());
+    assert_eq!(parsed.query(), "w=auto");
+    let resolved = parsed.with_resolved_width(640);
+    assert!(!resolved.is_auto_width());
+    assert_eq!(resolved.query(), "w=640");
 }
 
 #[test]

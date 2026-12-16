@@ -1058,7 +1058,7 @@ async fn head_requests_answer_a_get_route() {
     get.assert_ok();
     let etag = get.header("etag").expect("etag").to_owned();
 
-    // Routes are matched per HTTP method in framework 0.3; a `GET` route must still answer `HEAD`.
+    // Routes are matched per HTTP method in framework 0.4; a `GET` route must still answer `HEAD`.
     let head = app.request(laravel::http::Method::HEAD, &signed).await;
     head.assert_ok();
     assert_eq!(head.header("etag"), Some(etag.as_str()));

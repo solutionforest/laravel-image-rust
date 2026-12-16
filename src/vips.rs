@@ -114,7 +114,7 @@ impl ImageDriver for VipsDriver {
     fn decode(&self, bytes: &[u8], max_pixels: u64) -> Result<DecodedImage, Error> {
         let format = detect_format(bytes)?;
         // BMP has no libvips buffer loader in the generated bindings; use the pure driver.
-        if format == Format::Bmp {
+        if matches!(format, Format::Bmp | Format::Tiff) {
             return PureRustDriver.decode(bytes, max_pixels);
         }
         let header = load_header(format, bytes)?;
@@ -144,10 +144,10 @@ impl ImageDriver for VipsDriver {
         let format = detect_format(bytes)?;
         // Only JPEG benefits from libvips shrink-on-load. Everything else takes the full path so
         // output geometry and quality match the pure driver.
-        if format != Format::Jpeg && format != Format::Bmp {
+        if format != Format::Jpeg && !matches!(format, Format::Bmp | Format::Tiff) {
             return self.decode(bytes, max_pixels);
         }
-        if format == Format::Bmp {
+        if matches!(format, Format::Bmp | Format::Tiff) {
             return PureRustDriver.decode_with_hint(bytes, max_pixels, target);
         }
 
@@ -286,7 +286,7 @@ fn encode_vips(
             )
             .map_err(|error| Error::Encode(format!("libvips memory image: {error:?}")))?
         }
-        Format::Gif | Format::Bmp => {
+        Format::Gif | Format::Bmp | Format::Tiff => {
             return PureRustDriver.encode_with_icc(image, format, quality, icc);
         }
     };
@@ -361,7 +361,9 @@ fn encode_vips(
                 Ok,
             )
         }
-        Format::Gif | Format::Bmp => PureRustDriver.encode_with_icc(image, format, quality, icc),
+        Format::Gif | Format::Bmp | Format::Tiff => {
+            PureRustDriver.encode_with_icc(image, format, quality, icc)
+        }
     }
 }
 
@@ -388,9 +390,9 @@ fn load_header(format: Format, bytes: &[u8]) -> Result<VipsImage, Error> {
         Format::Webp => ops::webpload_buffer(bytes),
         Format::Gif => ops::gifload_buffer(bytes),
         Format::Avif => ops::heifload_buffer(bytes),
-        Format::Bmp => {
+        Format::Bmp | Format::Tiff => {
             return Err(Error::UnsupportedFormat(
-                "BMP decoding uses the pure driver".to_owned(),
+                "BMP/TIFF decoding uses the pure driver".to_owned(),
             ));
         }
     };

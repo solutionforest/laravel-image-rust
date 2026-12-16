@@ -1064,6 +1064,13 @@ impl Image {
         self
     }
 
+    /// Sets the target output format to TIFF.
+    #[must_use]
+    pub const fn to_tiff(mut self) -> Self {
+        self.format = Format::Tiff;
+        self
+    }
+
     /// Sets the target output quality (`1..=100`, clamped).
     #[must_use]
     pub fn quality(mut self, quality: u8) -> Self {

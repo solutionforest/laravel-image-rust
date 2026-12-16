@@ -451,6 +451,14 @@ impl ImageDriver for PureRustDriver {
                     .write_image(image.as_raw(), w, h, ColorType::Rgba8.into())
                     .map_err(|e| Error::Encode(e.to_string()))?;
             }
+            Format::Tiff => {
+                let mut cursor = Cursor::new(Vec::new());
+                let encoder = image::codecs::tiff::TiffEncoder::new(&mut cursor);
+                encoder
+                    .write_image(image.as_raw(), w, h, ColorType::Rgba8.into())
+                    .map_err(|e| Error::Encode(e.to_string()))?;
+                out = cursor.into_inner();
+            }
         }
 
         Ok(out)

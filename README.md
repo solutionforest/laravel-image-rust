@@ -231,6 +231,7 @@ flowchart LR
 | `p` | a name from `IMAGE_PRESETS` | Expands the named preset first; explicit params override it |
 | `exp` | positive unix timestamp | Optional expiry bound into the HMAC; `403` once passed |
 | `progressive` | `true` or `false` | Enable progressive JPEG or interlaced PNG output (requires `IMAGE_DRIVER=vips`; pure driver returns 400) |
+| `metadata` | `strip`, `copyright`, `keep` | Metadata policy: default strips EXIF/GPS/XMP/IPTC/C2PA; `copyright` preserves XMP/IPTC/C2PA (JPEG/PNG); `keep` also preserves EXIF (JPEG/PNG) |
 | `border` | `<width>[,<color>]` | Draw a solid border (`1..=1000` px) in a hex/`transparent` color (default white) around the output |
 | `radius` | `0..=1000` | Round the output corners with an anti-aliased alpha mask |
 | `pad` | `<all>` or `<v>,<h>` or `<t>,<r>,<b>,<l>` | Expand the canvas around the output using the `bg` color (default transparent) |

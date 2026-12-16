@@ -15,7 +15,9 @@ use crate::format::{Format, OutputFormat};
 use crate::icc::SourceIcc;
 use crate::image::{Image, hex_prefix};
 use crate::memcache;
-use crate::transform::{AnimationMode, Transform, normalize_path, sign, valid_preset_name, verify};
+use crate::transform::{
+    AnimationMode, MetadataMode, Transform, normalize_path, sign, valid_preset_name, verify,
+};
 use crate::{Error, ImageConfig};
 
 /// Maximum source file size read by the dynamic HTTP route (64 MiB).
@@ -674,6 +676,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         .into());
     }
     let progressive = transform.is_progressive();
+    let metadata_mode = transform.metadata_mode();
     if progressive
         && (!matches!(serve_format, Format::Jpeg | Format::Png)
             || !matches!(job, Job::Normal | Job::Passthrough))
@@ -724,7 +727,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
                     )?;
                     processed = processed.place(&overlay_image, *position, *x, *y, *opacity);
                 }
-                match auto_quality {
+                let encoded = match auto_quality {
                     Some(auto) => processed.encode_auto_with_options(
                         serve_format,
                         auto,
@@ -742,6 +745,11 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
                         !strip_icc,
                         progressive,
                     ),
+                }?;
+                if metadata_mode == MetadataMode::Strip {
+                    Ok(encoded)
+                } else {
+                    crate::metadata::splice(&raw_bytes, encoded, serve_format, metadata_mode)
                 }
             }
         }

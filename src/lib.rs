@@ -142,6 +142,9 @@ pub struct ImageConfig {
     /// Responsive width breakpoints used by `w=auto` (`IMAGE_AUTO_WIDTHS`, comma separated).
     #[env("IMAGE_AUTO_WIDTHS", separator = ",")]
     pub auto_widths: Vec<String>,
+    /// Allowlisted hosts for signed `remote=` source URLs (`IMAGE_REMOTE_HOSTS`, comma separated).
+    #[env("IMAGE_REMOTE_HOSTS", separator = ",")]
+    pub remote_hosts: Vec<String>,
 }
 
 impl fmt::Debug for ImageConfig {
@@ -166,6 +169,7 @@ impl fmt::Debug for ImageConfig {
             .field("driver", &self.driver)
             .field("cache_tags", &self.cache_tags)
             .field("auto_widths", &self.auto_widths)
+            .field("remote_hosts", &self.remote_hosts)
             .finish()
     }
 }

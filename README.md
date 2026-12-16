@@ -51,7 +51,7 @@ Neither official `laravel-rust` (v0.4) nor `go.laravel.com` (v0.4) ships a first
 
 | `laravel-image-rust` | `laravel-rust` | Rust |
 | --- | --- | --- |
-| `main` (next release) | 0.4 | 1.99+ |
+| `v0.2.0` | 0.4 | 1.99+ |
 | `v0.1.0` | 0.2 | 1.99+ |
 
 The library tracks Laravel Rust minor releases; because `laravel-rust` is pre-1.0, each new minor requires a matching library release.

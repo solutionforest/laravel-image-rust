@@ -114,13 +114,19 @@ fn parse_preset_definition(query: &str) -> Result<HashMap<String, String>, Error
 fn apply_param(transform: &mut Transform, key: &str, val: &str) -> Result<(), Error> {
     match key {
         "w" => {
-            let w: u32 = parse_num(key, val)?;
-            if w == 0 {
-                return Err(Error::InvalidParameter(
-                    "w must be greater than 0".to_owned(),
-                ));
+            if val.trim().eq_ignore_ascii_case("auto") {
+                transform.auto_width = true;
+                transform.width = None;
+            } else {
+                let w: u32 = parse_num(key, val)?;
+                if w == 0 {
+                    return Err(Error::InvalidParameter(
+                        "w must be greater than 0".to_owned(),
+                    ));
+                }
+                transform.width = Some(w);
+                transform.auto_width = false;
             }
-            transform.width = Some(w);
         }
         "h" => {
             let h: u32 = parse_num(key, val)?;
@@ -633,6 +639,7 @@ fn parse_overlay(value: &str) -> Result<Overlay, Error> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Transform {
     width: Option<u32>,
+    auto_width: bool,
     height: Option<u32>,
     dpr: Option<u8>,
     fit: Fit,
@@ -674,6 +681,29 @@ impl Transform {
     pub const fn width(mut self, width: u32) -> Self {
         self.width = if width > 0 { Some(width) } else { None };
         self
+    }
+
+    /// Enables responsive width selection from client hints (`w=auto`).
+    #[must_use]
+    pub const fn auto_width(mut self) -> Self {
+        self.auto_width = true;
+        self.width = None;
+        self
+    }
+
+    /// Reports whether `w=auto` was requested.
+    #[must_use]
+    pub const fn is_auto_width(&self) -> bool {
+        self.auto_width
+    }
+
+    /// Returns a copy with the auto width resolved to a concrete pixel width.
+    #[must_use]
+    pub fn with_resolved_width(&self, width: u32) -> Self {
+        let mut transform = self.clone();
+        transform.auto_width = false;
+        transform.width = (width > 0).then_some(width);
+        transform
     }
 
     /// Sets height in CSS pixels (`h`).
@@ -973,6 +1003,7 @@ impl Transform {
     #[must_use]
     pub fn is_identity(&self) -> bool {
         self.width.is_none()
+            && !self.auto_width
             && self.height.is_none()
             && self.dpr.is_none()
             && self.fit == Fit::ScaleDown
@@ -1048,7 +1079,9 @@ impl Transform {
             let _ = write!(out, "{key}={val}");
         };
 
-        if let Some(w) = self.width {
+        if self.auto_width {
+            push("w", &"auto");
+        } else if let Some(w) = self.width {
             push("w", &w);
         }
         if let Some(h) = self.height {

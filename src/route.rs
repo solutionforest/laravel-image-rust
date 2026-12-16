@@ -31,6 +31,7 @@ pub struct ImageResponse {
     max_age: Option<u32>,
     private: bool,
     vary_accept: bool,
+    vary_hints: bool,
     cache_tags: Option<String>,
 }
 
@@ -49,6 +50,7 @@ impl ImageResponse {
             max_age: None,
             private: false,
             vary_accept: false,
+            vary_hints: false,
             cache_tags: None,
         }
     }
@@ -71,6 +73,13 @@ impl ImageResponse {
     #[must_use]
     pub const fn vary_accept(mut self, vary: bool) -> Self {
         self.vary_accept = vary;
+        self
+    }
+
+    /// Adds client-hint headers to `Vary` (used when `w=auto` negotiates a responsive width).
+    #[must_use]
+    pub const fn vary_hints(mut self, vary: bool) -> Self {
+        self.vary_hints = vary;
         self
     }
 
@@ -114,8 +123,16 @@ impl IntoResponse for ImageResponse {
         if let Some(seconds) = self.max_age {
             builder = builder.header(header::CACHE_CONTROL, cache_control(seconds, self.private));
         }
-        if self.vary_accept {
-            builder = builder.header(header::VARY, "Accept");
+        let vary_value = match (self.vary_accept, self.vary_hints) {
+            (true, true) => {
+                Some("Accept, Sec-CH-Width, Width, Sec-CH-Viewport-Width, Viewport-Width")
+            }
+            (true, false) => Some("Accept"),
+            (false, true) => Some("Sec-CH-Width, Width, Sec-CH-Viewport-Width, Viewport-Width"),
+            (false, false) => None,
+        };
+        if let Some(vary) = vary_value {
+            builder = builder.header(header::VARY, vary);
         }
         if let Some(tags) = &self.cache_tags {
             let name = laravel::axum::http::HeaderName::from_static("cache-tag");
@@ -344,6 +361,14 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         return Err(Error::InvalidSignature.into());
     }
     transform.validate(&config)?;
+    let auto_width_requested = transform.is_auto_width();
+    let transform = if auto_width_requested {
+        let width = resolve_auto_width(&request, &config)?;
+        transform.with_resolved_width(width)
+    } else {
+        transform
+    };
+    let vary_hints = auto_width_requested;
     let max_age = effective_max_age(&config, &transform)?;
 
     let accept = request
@@ -410,6 +435,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         config: &config,
         max_age,
         vary_accept,
+        vary_hints,
         cache_tags: cache_tags.clone(),
     };
     let mut served = load_alias(&cache, mem_limit, &alias_path)
@@ -426,6 +452,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
             &config,
             max_age,
             vary_accept,
+            vary_hints,
             cache_tags.as_deref(),
         ));
     }
@@ -446,6 +473,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
                 &config,
                 max_age,
                 vary_accept,
+                vary_hints,
                 cache_tags.as_deref(),
             ));
         }
@@ -604,6 +632,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
             &config,
             max_age,
             vary_accept,
+            vary_hints,
             cache_tags.as_deref(),
         ));
     }
@@ -692,6 +721,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         &config,
         max_age,
         vary_accept,
+        vary_hints,
         cache_tags.as_deref(),
     ))
 }
@@ -709,6 +739,7 @@ enum Job {
     Normal,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cached_response(
     bytes: Bytes,
     format: Format,
@@ -716,6 +747,7 @@ fn cached_response(
     config: &ImageConfig,
     max_age: u32,
     vary_accept: bool,
+    vary_hints: bool,
     cache_tags: Option<&str>,
 ) -> Response {
     ImageResponse::from_bytes(bytes, format)
@@ -723,8 +755,63 @@ fn cached_response(
         .max_age(max_age)
         .private(config.private)
         .vary_accept(vary_accept)
+        .vary_hints(vary_hints)
         .with_cache_tags(cache_tags)
         .into_response()
+}
+
+fn resolve_auto_width(request: &Request, config: &ImageConfig) -> Result<u32, Error> {
+    let mut breakpoints: Vec<u32> = Vec::new();
+    for raw in &config.auto_widths {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let width: u32 = raw.parse().map_err(|_| {
+            Error::InvalidParameter("IMAGE_AUTO_WIDTHS values must be positive integers".to_owned())
+        })?;
+        if width == 0 || width > config.max_dimension {
+            return Err(Error::InvalidParameter(
+                "IMAGE_AUTO_WIDTHS values must be between 1 and IMAGE_MAX_DIMENSION".to_owned(),
+            ));
+        }
+        breakpoints.push(width);
+    }
+    if breakpoints.is_empty() {
+        breakpoints = vec![320, 640, 960, 1280]
+            .into_iter()
+            .filter(|&width| width <= config.max_dimension)
+            .collect();
+    }
+    if breakpoints.is_empty() {
+        breakpoints.push(config.max_dimension);
+    }
+    breakpoints.sort_unstable();
+    breakpoints.dedup();
+    let hint = [
+        "sec-ch-width",
+        "width",
+        "sec-ch-viewport-width",
+        "viewport-width",
+    ]
+    .into_iter()
+    .find_map(|name| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .filter(|&width| width > 0)
+    });
+    let max_breakpoint = breakpoints.last().copied().unwrap_or(config.max_dimension);
+    let selected = hint.map_or(max_breakpoint, |width| {
+        breakpoints
+            .iter()
+            .copied()
+            .find(|&candidate| candidate >= width)
+            .unwrap_or(max_breakpoint)
+    });
+    Ok(selected.min(config.max_dimension))
 }
 
 fn effective_max_age(config: &ImageConfig, transform: &Transform) -> Result<u32, Error> {
@@ -741,11 +828,13 @@ fn effective_max_age(config: &ImageConfig, transform: &Transform) -> Result<u32,
     Ok(u32::try_from(capped).unwrap_or(config.max_age))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn not_modified_response(
     etag: &str,
     config: &ImageConfig,
     max_age: u32,
     vary_accept: bool,
+    vary_hints: bool,
     cache_tags: Option<&str>,
 ) -> Response {
     let mut builder = laravel::axum::http::Response::builder()
@@ -755,8 +844,14 @@ fn not_modified_response(
             header::CACHE_CONTROL,
             cache_control(max_age, config.private),
         );
-    if vary_accept {
-        builder = builder.header(header::VARY, "Accept");
+    let vary_value = match (vary_accept, vary_hints) {
+        (true, true) => Some("Accept, Sec-CH-Width, Width, Sec-CH-Viewport-Width, Viewport-Width"),
+        (true, false) => Some("Accept"),
+        (false, true) => Some("Sec-CH-Width, Width, Sec-CH-Viewport-Width, Viewport-Width"),
+        (false, false) => None,
+    };
+    if let Some(vary) = vary_value {
+        builder = builder.header(header::VARY, vary);
     }
     if let Some(tags) = cache_tags {
         let name = laravel::axum::http::HeaderName::from_static("cache-tag");
@@ -800,6 +895,7 @@ struct ServeContext<'a> {
     config: &'a ImageConfig,
     max_age: u32,
     vary_accept: bool,
+    vary_hints: bool,
     cache_tags: Option<String>,
 }
 
@@ -872,6 +968,7 @@ async fn serve_from_cache(
             ctx.config,
             ctx.max_age,
             ctx.vary_accept,
+            ctx.vary_hints,
             ctx.cache_tags.as_deref(),
         ));
     }
@@ -884,6 +981,7 @@ async fn serve_from_cache(
             ctx.config,
             ctx.max_age,
             ctx.vary_accept,
+            ctx.vary_hints,
             ctx.cache_tags.as_deref(),
         ));
     }

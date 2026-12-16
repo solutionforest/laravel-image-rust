@@ -207,7 +207,7 @@ flowchart LR
 
 | Parameter | Accepted Values | Description |
 | --- | --- | --- |
-| `w`, `h` | positive integer | Target CSS pixels (multiplied by `dpr`) |
+| `w`, `h` | positive integer (`w=auto` supported) | Target CSS pixels (multiplied by `dpr`); `w=auto` selects a responsive width from Client Hints (`Sec-CH-Width`/`Width`/`Viewport-Width`) using `IMAGE_AUTO_WIDTHS` |
 | `dpr` | `1..=4` | Device pixel ratio (default `1`, omitted) |
 | `fit` | `scale-down`, `scale`, `cover`, `contain`, `resize` | Resize strategy (default `scale-down`) |
 | `pos` | `center`, `top`, `bottom`, `left`, `right`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, `smart`, or `fx,fy` (`0.00..=1.00`) | Focal anchor for `cover` / `contain`. `smart` picks a content-aware saliency point (edge-energy + centre bias) |
@@ -321,6 +321,7 @@ All settings load automatically from environment variables via Laravel Rust's `S
 | `IMAGE_MAX_FRAMES` | `200` | Maximum frames decoded/resized for an animated GIF; more frames (or total pixels across frames above `IMAGE_MAX_PIXELS`) return `422` |
 | `IMAGE_DRIVER` | `pure` | Image driver: `pure` (zero C dependencies) or `vips` (requires `--features vips` and libvips ≥ 8.15; fails at boot otherwise) |
 | `IMAGE_CACHE_TAGS` | `false` | Emit deterministic `Cache-Tag` and `Surrogate-Key` headers (`img,img:<sha256-prefix-of-path>`) on `200`/`304` for one-call CDN purges |
+| `IMAGE_AUTO_WIDTHS` | `320,640,960,1280` | Responsive width breakpoints for `w=auto` (comma separated) |
 
 ### Metadata & animation limitations
 

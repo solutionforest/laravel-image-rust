@@ -210,7 +210,7 @@ flowchart LR
 | `w`, `h` | positive integer (`w=auto` supported) | Target CSS pixels (multiplied by `dpr`); `w=auto` selects a responsive width from Client Hints (`Sec-CH-Width`/`Width`/`Viewport-Width`) using `IMAGE_AUTO_WIDTHS` |
 | `dpr` | `1..=4` | Device pixel ratio (default `1`, omitted) |
 | `fit` | `scale-down`, `scale`, `cover`, `contain`, `resize` | Resize strategy (default `scale-down`) |
-| `pos` | `center`, `top`, `bottom`, `left`, `right`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, `smart`, or `fx,fy` (`0.00..=1.00`) | Focal anchor for `cover` / `contain`. `smart` picks a content-aware saliency point (edge-energy + centre bias) |
+| `pos` | `center`, `top`, `bottom`, `left`, `right`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, `smart`, or `fx,fy` (`0.00..=1.00`) | Focal anchor for `cover` / `contain`. `smart` picks a content-aware saliency point (edge-energy + centre bias); `face` uses the driver's optional face detector or the in-tree skin-tone heuristic, falling back to saliency |
 | `crop` | `w,h,x,y` | Explicit pre-resize pixel crop |
 | `trim` | `true` or `1..=100` | Auto-trim a solid/transparent border before resize; the number is the per-channel tolerance |
 | `bg` | `dominant`, `transparent`, or hex (`ffffff`, `ff000080`) | Background fill for `contain` and `rot` |

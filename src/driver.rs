@@ -127,6 +127,14 @@ pub trait ImageDriver: fmt::Debug + Send + Sync {
         ))
     }
 
+    /// Picks a face-aware focal point `(fx, fy)` in `0.0..=1.0`, or `None` to use the shared
+    /// in-tree heuristic. Drivers with a native face detector (or an external sidecar) override
+    /// this; the default returns `None`.
+    fn face_focal(&self, image: &RgbaImage) -> Option<(f64, f64)> {
+        let _ = image;
+        None
+    }
+
     /// Picks a `width` x `height` crop of `image` using a content-aware saliency strategy
     /// (`pos=smart`).
     ///

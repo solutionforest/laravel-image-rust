@@ -603,7 +603,10 @@ fn parse_overlay(value: &str) -> Result<Overlay, Error> {
     };
     let position = if let Some(text) = parts.get(2) {
         let position: Position = text.trim().parse()?;
-        if matches!(position, Position::Focal { .. } | Position::Smart) {
+        if matches!(
+            position,
+            Position::Focal { .. } | Position::Smart | Position::Face
+        ) {
             return Err(Error::InvalidParameter(
                 "overlay anchor must be center/top/bottom/left/right or a corner".to_owned(),
             ));

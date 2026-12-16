@@ -936,6 +936,32 @@ fn progressive_query_and_driver_support() {
 }
 
 #[test]
+fn face_position_uses_skin_region_and_parses() {
+    let (pos, _) = Transform::parse("pos=face").unwrap();
+    assert_eq!(pos.query(), "pos=face");
+    assert_eq!("face".parse::<Position>().unwrap(), Position::Face);
+
+    let mut rgba = image::RgbaImage::from_pixel(100, 100, image::Rgba([30, 80, 200, 255]));
+    for y in 0..20 {
+        for x in 0..20 {
+            rgba.put_pixel(x, y, image::Rgba([224, 172, 140, 255]));
+        }
+    }
+    let face = Image::from_rgba(rgba.clone(), Format::Png).cover_at(50, 25, Position::Face);
+    let px = face.rgba().get_pixel(1, 1).0;
+    assert!(
+        px[0] > 200 && px[1] > 150,
+        "expected skin region, got {px:?}"
+    );
+    let center = Image::from_rgba(rgba, Format::Png).cover_at(50, 25, Position::Center);
+    let px = center.rgba().get_pixel(1, 1).0;
+    assert!(
+        px[2] > 150 && px[0] < 100,
+        "expected blue center crop, got {px:?}"
+    );
+}
+
+#[test]
 fn border_radius_pad_and_overlay_query_contract() {
     let transform = Transform::new()
         .width(10)

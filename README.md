@@ -670,6 +670,35 @@ cargo test --all-targets --features vips
 
 - Go (`go.laravel.com`): [`solutionforest/laravel-image-go`](https://github.com/solutionforest/laravel-image-go)
 
+## CDN deployment recipes & migration guide
+
+### Put a CDN in front
+
+- **Cloudflare:** create a Cache Rule for `/img/*` with Edge TTL respecting origin `Cache-Control`; enable `Vary: Accept` handling (Cloudflare respects `Vary` by default for cache keys; if using client hints for `w=auto`, also vary on the sent hint headers). Purge by URL, or by Cache-Tag on plans that support tag purge.
+- **Fastly:** cache `/img/*` with query-string caching enabled, forward `Accept` and the `Sec-CH-*`/`Width` headers when using `fm=auto`/`w=auto`, and purge with the `Surrogate-Key` header emitted when `IMAGE_CACHE_TAGS=true`.
+- **CloudFront:** use a managed/custom cache policy that includes all query strings (signed transform params live in the query), forwards `Accept` and client-hint headers, and sets a long TTL matching `IMAGE_MAX_AGE`; invalidate `/img/*` or purge by tag where supported.
+- Keep the derivative cache on a shared disk (`IMAGE_CACHE_DISK`) for multi-node origins, and use `image:warm` after deploys or content changes.
+
+### Parameter migration map
+
+| Platform parameter | laravel-image equivalent |
+| --- | --- |
+| Imgix `w`, `h`, `dpr` | `w`, `h`, `dpr` |
+| Imgix `fit=crop` / `crop=faces` / `fp-x/fp-y` | `fit=cover` + `pos=face` / `pos=smart` / `pos=fx,fy` |
+| Imgix `auto=format,compress`, `q` | `fm=auto`, `q=auto` (or `q=1..100`) |
+| Imgix `trim` | `trim=true` or `trim=1..100` |
+| Imgix `mark` / `blend` | `overlay` (path/opacity/anchor/offsets) |
+| Cloudinary `w_`, `h_`, `c_fill`, `g_auto`/`g_face` | `w`, `h`, `fit=cover`, `pos=smart`/`pos=face` |
+| Cloudinary `f_auto`, `q_auto` | `fm=auto`, `q=auto`/`auto:eco`/`auto:best` |
+| Cloudinary `e_trim` | `trim=true` |
+| Cloudflare `width`, `height`, `fit=cover`, `gravity=auto` | `w`, `h`, `fit=cover`, `pos=smart` (or `pos=face`) |
+| Cloudflare `format=auto`, `quality=high` | `fm=auto`, `q=auto:best` |
+| Cloudflare `dpr` | `dpr` (1..4) |
+| Cloudflare `trim=color` | `trim=true` |
+| Platform signed URL tokens | `s` HMAC-SHA256 + optional `exp`, or presets-only mode |
+
+**Format note:** JPEG, PNG, WebP, GIF, BMP, AVIF and TIFF are supported. HEIC and SVG are intentionally rejected without a sanctioned decoder/rasterizer; convert them upstream or use a dedicated media pipeline.
+
 ## License
 
 MIT — Copyright (c) 2026 Solution Forest Limited. See [LICENSE](LICENSE).

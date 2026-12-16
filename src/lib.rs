@@ -33,6 +33,7 @@
 // `deny` that the module locally relaxes; `forbid` is restored whenever `vips` is off.
 #![cfg_attr(not(feature = "vips"), forbid(unsafe_code))]
 
+mod addon;
 mod animation;
 mod color;
 mod command;
@@ -61,6 +62,7 @@ use laravel::context::Context;
 use laravel::errors::Status;
 use laravel::foundation::ServiceProvider;
 
+pub use crate::addon::{ImageAddon, register_addon, registered_addons, unregister_addon};
 pub use crate::color::{Background, Color, dominant_color};
 pub use crate::command::{clear, warm};
 pub use crate::driver::{DecodedImage, DriverKind, ImageDriver, PureRustDriver, Transformation};

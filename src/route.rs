@@ -384,6 +384,11 @@ async fn show_inner(
     } else {
         transform
     };
+    if let Some((addon_name, _)) = transform.addon_spec()
+        && !crate::addon::has_addon(addon_name)
+    {
+        return Err(Error::InvalidParameter(format!("unknown addon `{addon_name}`")).into());
+    }
     let vary_hints = auto_width_requested;
     let max_age = effective_max_age(&config, &transform)?;
 
@@ -690,6 +695,12 @@ async fn show_inner(
         )
         .into());
     }
+    if matches!(job, Job::GifFrames | Job::WebpToGif) && transform.addon_spec().is_some() {
+        return Err(Error::UnsupportedFormat(
+            "addons are not supported on animated images; add anim=first to flatten it".to_owned(),
+        )
+        .into());
+    }
     let progressive = transform.is_progressive();
     let metadata_mode = transform.metadata_mode();
     if progressive
@@ -741,6 +752,12 @@ async fn show_inner(
                         driver,
                     )?;
                     processed = processed.place(&overlay_image, *position, *x, *y, *opacity);
+                }
+                if let Some((addon_name, addon_options)) = transform_clone.addon_spec() {
+                    let addon = crate::addon::get_addon(addon_name).ok_or_else(|| {
+                        Error::InvalidParameter(format!("unknown addon `{addon_name}`"))
+                    })?;
+                    processed = addon.apply(processed, addon_options)?;
                 }
                 let encoded = match auto_quality {
                     Some(auto) => processed.encode_auto_with_options(

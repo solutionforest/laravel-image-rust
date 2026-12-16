@@ -20,7 +20,7 @@ use crate::{Error, ImageConfig};
 type HmacSha256 = Hmac<Sha256>;
 
 /// Canonical parameter serialization order shared with `solutionforest/laravel-image-go`.
-const PARAM_ORDER: [&str; 30] = [
+const PARAM_ORDER: [&str; 32] = [
     "w",
     "h",
     "dpr",
@@ -45,6 +45,8 @@ const PARAM_ORDER: [&str; 30] = [
     "anim",
     "progressive",
     "metadata",
+    "addon",
+    "addon_opt",
     "border",
     "radius",
     "pad",
@@ -302,6 +304,33 @@ fn apply_param(transform: &mut Transform, key: &str, val: &str) -> Result<(), Er
                 }
             };
         }
+        "addon" => {
+            let name = val.trim();
+            if !crate::addon::valid_addon_name(name) {
+                return Err(Error::InvalidParameter(format!(
+                    "addon name `{name}` must match [A-Za-z0-9_.-] and be at most 64 characters"
+                )));
+            }
+            transform.addon = Some(AddonSpec {
+                name: name.to_owned(),
+                options: transform
+                    .addon
+                    .as_ref()
+                    .and_then(|existing| existing.options.clone()),
+            });
+        }
+        "addon_opt" => {
+            let Some(addon) = transform.addon.as_mut() else {
+                return Err(Error::InvalidParameter(
+                    "addon_opt requires an addon parameter".to_owned(),
+                ));
+            };
+            addon.options = if val.is_empty() {
+                None
+            } else {
+                Some(val.to_owned())
+            };
+        }
         "border" => transform.border = Some(parse_border(val)?),
         "radius" => {
             let radius: u16 = parse_num(key, val)?;
@@ -473,6 +502,19 @@ impl AnimationMode {
             Self::Auto => None,
             Self::First => Some("first"),
         }
+    }
+}
+
+/// Addon selection (`addon=<name>` plus optional `addon_opt=<percent-encoded value>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AddonSpec {
+    name: String,
+    options: Option<String>,
+}
+
+impl fmt::Display for AddonSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
     }
 }
 
@@ -726,6 +768,7 @@ pub struct Transform {
     animation: AnimationMode,
     progressive: bool,
     metadata: MetadataMode,
+    addon: Option<AddonSpec>,
     border: Option<Border>,
     radius: Option<u16>,
     pad: Option<[u16; 4]>,
@@ -976,6 +1019,25 @@ impl Transform {
         self.metadata
     }
 
+    /// Selects a registered addon/plugin (`addon=<name>` + optional `addon_opt`).
+    #[must_use]
+    pub fn addon(mut self, name: impl Into<String>, options: impl Into<String>) -> Self {
+        let options = options.into();
+        self.addon = Some(AddonSpec {
+            name: name.into(),
+            options: (!options.is_empty()).then_some(options),
+        });
+        self
+    }
+
+    /// Selected addon name and decoded options (empty string when omitted).
+    #[must_use]
+    pub fn addon_spec(&self) -> Option<(&str, &str)> {
+        self.addon
+            .as_ref()
+            .map(|a| (a.name.as_str(), a.options.as_deref().unwrap_or("")))
+    }
+
     /// Draws a solid border of `width` pixels in `color` around the output (`border`).
     #[must_use]
     pub const fn border(mut self, width: u16, color: Color) -> Self {
@@ -1131,6 +1193,7 @@ impl Transform {
             && self.animation == AnimationMode::Auto
             && !self.progressive
             && self.metadata == MetadataMode::Strip
+            && self.addon.is_none()
             && self.border.is_none()
             && self.radius.is_none()
             && self.pad.is_none()
@@ -1273,6 +1336,12 @@ impl Transform {
         }
         if let Some(metadata) = self.metadata.as_str() {
             push("metadata", &metadata);
+        }
+        if let Some(addon) = &self.addon {
+            push("addon", addon);
+            if let Some(options) = &addon.options {
+                push("addon_opt", &percent_encode(options));
+            }
         }
         if let Some(border) = self.border {
             push("border", &border);

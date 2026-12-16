@@ -232,6 +232,8 @@ flowchart LR
 | `exp` | positive unix timestamp | Optional expiry bound into the HMAC; `403` once passed |
 | `progressive` | `true` or `false` | Enable progressive JPEG or interlaced PNG output (requires `IMAGE_DRIVER=vips`; pure driver returns 400) |
 | `metadata` | `strip`, `copyright`, `keep` | Metadata policy: default strips EXIF/GPS/XMP/IPTC/C2PA; `copyright` preserves XMP/IPTC/C2PA (JPEG/PNG); `keep` also preserves EXIF (JPEG/PNG) |
+| `addon` | addon name (`[A-Za-z0-9_.-]+`) | Optional registered addon/plugin (`register_addon` / `RegisterAddon`); runs after transform/overlay before encoding |
+| `addon_opt` | percent-encoded string | Optional decoded options passed to the selected addon (requires `addon`) |
 | `border` | `<width>[,<color>]` | Draw a solid border (`1..=1000` px) in a hex/`transparent` color (default white) around the output |
 | `radius` | `0..=1000` | Round the output corners with an anti-aliased alpha mask |
 | `pad` | `<all>` or `<v>,<h>` or `<t>,<r>,<b>,<l>` | Expand the canvas around the output using the `bg` color (default transparent) |
@@ -486,6 +488,31 @@ let tinted = img.transform(&RedTint)?;
 ```
 
 ---
+
+## Addons & plugins
+
+Optional capabilities (such as background removal via a sidecar/model, branded filters or custom ML post-processing) can be registered as named addons without adding dependencies to the core library:
+
+```rust
+use std::sync::Arc;
+use laravel_image::{Error, Image, ImageAddon, register_addon};
+
+#[derive(Debug)]
+struct RemoveBg;
+
+impl ImageAddon for RemoveBg {
+    fn name(&self) -> &str { "removebg" }
+    fn apply(&self, image: Image, options: &str) -> Result<Image, Error> {
+        // Call your sidecar/model here and return an image with alpha.
+        let _ = options;
+        Ok(image)
+    }
+}
+
+register_addon(Arc::new(RemoveBg))?;
+```
+
+Enable it with the signed URL `addon=removebg` plus optional `addon_opt=<percent-encoded value>` (for example `addon=removebg&addon_opt=mode%3Dfast`), or fluently with `Image::apply_addon("removebg", "mode=fast")`. Addons run after the standard transform/overlay and before encoding; the derivative cache and metrics apply automatically. Unknown addons return `400`, and animated output requires `anim=first` when an addon is selected. Addon plugins are opt-in at runtime: register them at boot, keep heavy sidecars/queues outside request hot paths, and cache the result.
 
 ## Observability, warming & shared cache
 

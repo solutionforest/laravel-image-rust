@@ -986,6 +986,17 @@ fn tiff_round_trips_and_parses() {
 }
 
 #[test]
+fn addon_query_contract_round_trips() {
+    let transform = Transform::new().addon("removebg", "mode=fast");
+    assert_eq!(transform.query(), "addon=removebg&addon_opt=mode%3Dfast");
+    let (parsed, _) = Transform::parse("addon=removebg&addon_opt=mode%3Dfast").unwrap();
+    assert_eq!(parsed.addon_spec(), Some(("removebg", "mode=fast")));
+    assert_eq!(parsed.query(), transform.query());
+    assert!(Transform::parse("addon_opt=orphan").is_err());
+    assert!(Transform::parse("addon=bad/name").is_err());
+}
+
+#[test]
 fn border_radius_pad_and_overlay_query_contract() {
     let transform = Transform::new()
         .width(10)

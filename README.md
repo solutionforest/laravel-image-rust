@@ -34,11 +34,11 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 
 ## Why This Library?
 
-Neither official `laravel-rust` (v0.3) nor `go.laravel.com` (v0.3) ships a first-party image manipulation package yet—Laravel's built-in `Illuminate\Image` is PHP-only and does not include a dynamic URL route or rich color filters.
+Neither official `laravel-rust` (v0.4) nor `go.laravel.com` (v0.4) ships a first-party image manipulation package yet—Laravel's built-in `Illuminate\Image` is PHP-only and does not include a dynamic URL route or rich color filters.
 
 | Capability | Laravel PHP `Image` | Community Rust Crates | `solutionforest/laravel-image-rust` |
 | --- | :---: | :---: | :---: |
-| Runs natively in Laravel Rust (`laravel-rust 0.3`) | No (PHP) | Yes | **Yes** |
+| Runs natively in Laravel Rust (`laravel-rust 0.4`) | No (PHP) | Yes | **Yes** |
 | Fluent Laravel API (`from_storage`, `store*`, `dominant_color`) | Yes | Partial | **Yes** |
 | Signed `/img/{*path}` with crop, sharpen, contrast & filters | No | Resize/fit only | **Full pipeline** |
 | `fm=auto` (`Accept` AVIF/WebP negotiation + `Vary: Accept`) | No | No | **Yes** |

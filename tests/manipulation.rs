@@ -108,7 +108,8 @@ fn format_position_flip_fit_filter_and_crop_parsing() {
     assert_eq!(Format::from_str("avif").unwrap(), Format::Avif);
     assert_eq!(Format::from_str("gif").unwrap(), Format::Gif);
     assert_eq!(Format::from_str("bmp").unwrap(), Format::Bmp);
-    assert!(Format::from_str("tiff").is_err());
+    assert_eq!(Format::from_str("tiff").unwrap(), Format::Tiff);
+    assert!(Format::from_str("heic").is_err());
 
     assert_eq!(Format::from_path("a/b/photo.JPEG"), Some(Format::Jpeg));
     assert_eq!(Format::from_path("noext"), None);

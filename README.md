@@ -487,6 +487,12 @@ let tinted = img.transform(&RedTint)?;
 
 ---
 
+## Observability, warming & shared cache
+
+- **Metrics:** the route tracks requests, cache hits/misses, transforms, errors and bytes served. Read a snapshot with `laravel_image::metrics()` (Rust) or `manager.Metrics()` (Go); reset with `reset_metrics()` / `manager.ResetMetrics()`.
+- **Prewarming:** run `laravel image:warm <path> [query]` (Rust) or `go run . image:warm <path> [query]` (Go) to generate and cache a derivative through the same signed-route pipeline before traffic arrives.
+- **Shared/distributed cache:** point `IMAGE_CACHE_DISK` at a shared object-store disk (S3/R2/GCS) so every app node reuses the same derivatives; keep `IMAGE_MEMORY_CACHE_BYTES` as a per-node hot LRU and use `Cache-Tag`/`Surrogate-Key` for CDN purges.
+
 ## Performance
 
 [`examples/bench.rs`](examples/bench.rs) measures the exact decode → transform → encode pipeline the signed `/img` route executes on a cache miss. Reproduce it with:

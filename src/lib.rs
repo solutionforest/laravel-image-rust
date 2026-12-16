@@ -43,6 +43,7 @@ mod icc;
 mod image;
 mod memcache;
 mod metadata;
+mod metrics;
 mod quality;
 mod quantize;
 mod remote;
@@ -61,12 +62,13 @@ use laravel::errors::Status;
 use laravel::foundation::ServiceProvider;
 
 pub use crate::color::{Background, Color, dominant_color};
-pub use crate::command::clear;
+pub use crate::command::{clear, warm};
 pub use crate::driver::{DecodedImage, DriverKind, ImageDriver, PureRustDriver, Transformation};
 pub use crate::filters::Filter;
 pub use crate::format::{Format, OutputFormat};
 pub use crate::icc::SourceIcc;
 pub use crate::image::{CropRect, DEFAULT_MAX_PIXELS, DEFAULT_QUALITY, Flip, Image, Position};
+pub use crate::metrics::{ImageMetrics, metrics, reset_metrics};
 pub use crate::quality::AutoQuality;
 pub use crate::remote::RemoteSource;
 pub use crate::route::{

@@ -32,6 +32,7 @@ fn default_config() -> ImageConfig {
         driver: laravel_image::DriverKind::Pure,
         cache_tags: false,
         auto_widths: Vec::new(),
+        remote_hosts: Vec::new(),
     }
 }
 
@@ -903,6 +904,21 @@ fn auto_width_query_and_resolution() {
     let resolved = parsed.with_resolved_width(640);
     assert!(!resolved.is_auto_width());
     assert_eq!(resolved.query(), "w=640");
+}
+
+#[test]
+fn remote_source_query_encoding_round_trips() {
+    let transform = Transform::new().remote("https://images.example.com/a b.jpg?x=1");
+    assert_eq!(
+        transform.query(),
+        "remote=https%3A%2F%2Fimages.example.com%2Fa%20b.jpg%3Fx%3D1"
+    );
+    let (parsed, _) = Transform::parse(&transform.query()).unwrap();
+    assert_eq!(
+        parsed.remote_url(),
+        Some("https://images.example.com/a b.jpg?x=1")
+    );
+    assert_eq!(parsed.query(), transform.query());
 }
 
 #[test]

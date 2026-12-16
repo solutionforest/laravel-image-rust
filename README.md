@@ -234,6 +234,7 @@ flowchart LR
 | `radius` | `0..=1000` | Round the output corners with an anti-aliased alpha mask |
 | `pad` | `<all>` or `<v>,<h>` or `<t>,<r>,<b>,<l>` | Expand the canvas around the output using the `bg` color (default transparent) |
 | `overlay` | `<path>[,<opacity>[,<anchor>[,<x>,<y>]]]` | Place an overlay asset from the source disk (signed URLs only; not supported on animated output) |
+| `remote` | percent-encoded HTTPS URL | Fetch the source from an allowlisted remote origin (`IMAGE_REMOTE_HOSTS`) instead of the source disk; reuses the SSRF guards |
 | `s` | 32-char lowercase hex | Required truncated HMAC-SHA256 signature |
 
 ### Expiring Links, Named Presets & `srcset`
@@ -322,6 +323,7 @@ All settings load automatically from environment variables via Laravel Rust's `S
 | `IMAGE_DRIVER` | `pure` | Image driver: `pure` (zero C dependencies) or `vips` (requires `--features vips` and libvips ≥ 8.15; fails at boot otherwise) |
 | `IMAGE_CACHE_TAGS` | `false` | Emit deterministic `Cache-Tag` and `Surrogate-Key` headers (`img,img:<sha256-prefix-of-path>`) on `200`/`304` for one-call CDN purges |
 | `IMAGE_AUTO_WIDTHS` | `320,640,960,1280` | Responsive width breakpoints for `w=auto` (comma separated) |
+| `IMAGE_REMOTE_HOSTS` | none | Comma-separated host allowlist for signed `remote=` source URLs (exact or `*.example.com`); empty disables remote sources |
 
 ### Metadata & animation limitations
 

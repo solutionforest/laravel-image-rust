@@ -386,15 +386,28 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
     );
     let cache_tags = config.cache_tags.then(|| cache_tag_value(&path));
 
-    let source = resolve_disk(config.source_disk.as_deref())?;
-    let mem_limit = config.memory_cache_bytes;
-    let (source_size, modified) = source_metadata(mem_limit, &source, &path).await?;
-    if source_size > MAX_SOURCE_BYTES {
-        return Err(Error::FileTooLarge {
-            max_size: MAX_SOURCE_BYTES,
-        }
+    let remote_url = transform.remote_url().map(ToOwned::to_owned);
+    if remote_url.is_some() && config.remote_hosts.is_empty() {
+        return Err(Error::InvalidParameter(
+            "remote sources are disabled; configure IMAGE_REMOTE_HOSTS".to_owned(),
+        )
         .into());
     }
+
+    let source = resolve_disk(config.source_disk.as_deref())?;
+    let mem_limit = config.memory_cache_bytes;
+    let (source_size, modified) = if remote_url.is_some() {
+        (0, 0)
+    } else {
+        let (size, modified) = source_metadata(mem_limit, &source, &path).await?;
+        if size > MAX_SOURCE_BYTES {
+            return Err(Error::FileTooLarge {
+                max_size: MAX_SOURCE_BYTES,
+            }
+            .into());
+        }
+        (size, modified)
+    };
 
     let overlay_asset = transform
         .overlay_asset()
@@ -483,7 +496,16 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
     }
 
     // Fetch the source first: I/O should not hold a CPU permit.
-    let raw_bytes = source.get(&path).await.map_err(map_storage_error)?;
+    let raw_bytes = if let Some(remote_url) = &remote_url {
+        let options = crate::remote::RemoteSource {
+            allowed_hosts: config.remote_hosts.clone(),
+            max_bytes: MAX_SOURCE_BYTES,
+            ..crate::remote::RemoteSource::default()
+        };
+        Bytes::from(crate::remote::fetch(remote_url, &options).await?)
+    } else {
+        source.get(&path).await.map_err(map_storage_error)?
+    };
     let animation = crate::animation::detect(&raw_bytes);
     let animation_mode = transform.animation_mode();
     let max_pixels = config.max_pixels;

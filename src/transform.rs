@@ -20,7 +20,7 @@ use crate::{Error, ImageConfig};
 type HmacSha256 = Hmac<Sha256>;
 
 /// Canonical parameter serialization order shared with `solutionforest/laravel-image-go`.
-const PARAM_ORDER: [&str; 27] = [
+const PARAM_ORDER: [&str; 28] = [
     "w",
     "h",
     "dpr",
@@ -47,6 +47,7 @@ const PARAM_ORDER: [&str; 27] = [
     "radius",
     "pad",
     "overlay",
+    "remote",
     "exp",
 ];
 
@@ -296,6 +297,15 @@ fn apply_param(transform: &mut Transform, key: &str, val: &str) -> Result<(), Er
             let overlay = parse_overlay(val)?;
             normalize_path(&overlay.path)?;
             transform.overlay = Some(overlay);
+        }
+        "remote" => {
+            let url = val.trim();
+            if url.is_empty() {
+                return Err(Error::InvalidParameter(
+                    "remote must be a non-empty URL".to_owned(),
+                ));
+            }
+            transform.remote = Some(url.to_owned());
         }
         "exp" => {
             let exp: u64 = parse_num(key, val)?;
@@ -666,6 +676,7 @@ pub struct Transform {
     radius: Option<u16>,
     pad: Option<[u16; 4]>,
     overlay: Option<Overlay>,
+    remote: Option<String>,
     expires_at: Option<u64>,
 }
 
@@ -936,6 +947,19 @@ impl Transform {
             .map(|o| (o.path.as_str(), o.opacity, o.position, o.x, o.y))
     }
 
+    /// Sets a remote HTTPS origin URL for the signed route (`remote=<url>`).
+    #[must_use]
+    pub fn remote(mut self, url: impl Into<String>) -> Self {
+        self.remote = Some(url.into());
+        self
+    }
+
+    /// Remote origin URL when `remote` was requested.
+    #[must_use]
+    pub fn remote_url(&self) -> Option<&str> {
+        self.remote.as_deref()
+    }
+
     /// Sets the signed URL expiry as a unix timestamp (`exp`). The value is bound into the HMAC;
     /// the dynamic route returns `403` once it passes and caps `Cache-Control` to the remainder.
     #[must_use]
@@ -1029,6 +1053,7 @@ impl Transform {
             && self.radius.is_none()
             && self.pad.is_none()
             && self.overlay.is_none()
+            && self.remote.is_none()
     }
 
     /// Computes the size this transform will resize to, expressed in the *decoded* image's frame
@@ -1179,6 +1204,9 @@ impl Transform {
         }
         if let Some(overlay) = &self.overlay {
             push("overlay", overlay);
+        }
+        if let Some(remote) = &self.remote {
+            push("remote", &percent_encode(remote));
         }
         if include_exp && let Some(exp) = self.expires_at {
             push("exp", &exp);
@@ -1675,6 +1703,21 @@ fn percent_decode(input: &str) -> Result<String, Error> {
     }
     String::from_utf8(out)
         .map_err(|_| Error::InvalidParameter("parameter value is not valid UTF-8".to_owned()))
+}
+
+fn percent_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

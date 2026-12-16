@@ -20,7 +20,7 @@ use crate::{Error, ImageConfig};
 type HmacSha256 = Hmac<Sha256>;
 
 /// Canonical parameter serialization order shared with `solutionforest/laravel-image-go`.
-const PARAM_ORDER: [&str; 28] = [
+const PARAM_ORDER: [&str; 29] = [
     "w",
     "h",
     "dpr",
@@ -43,6 +43,7 @@ const PARAM_ORDER: [&str; 28] = [
     "q",
     "icc",
     "anim",
+    "progressive",
     "border",
     "radius",
     "pad",
@@ -277,6 +278,17 @@ fn apply_param(transform: &mut Transform, key: &str, val: &str) -> Result<(), Er
                 )));
             }
         },
+        "progressive" => {
+            transform.progressive = match val.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                other => {
+                    return Err(Error::InvalidParameter(format!(
+                        "progressive must be true or false, not `{other}`"
+                    )));
+                }
+            };
+        }
         "border" => transform.border = Some(parse_border(val)?),
         "radius" => {
             let radius: u16 = parse_num(key, val)?;
@@ -672,6 +684,7 @@ pub struct Transform {
     auto_quality: Option<AutoQuality>,
     strip_icc: Option<bool>,
     animation: AnimationMode,
+    progressive: bool,
     border: Option<Border>,
     radius: Option<u16>,
     pad: Option<[u16; 4]>,
@@ -896,6 +909,19 @@ impl Transform {
         self
     }
 
+    /// Enables progressive JPEG or interlaced PNG output (`progressive=true`).
+    #[must_use]
+    pub const fn progressive(mut self, enabled: bool) -> Self {
+        self.progressive = enabled;
+        self
+    }
+
+    /// Reports whether progressive/interlaced output was requested.
+    #[must_use]
+    pub const fn is_progressive(&self) -> bool {
+        self.progressive
+    }
+
     /// Draws a solid border of `width` pixels in `color` around the output (`border`).
     #[must_use]
     pub const fn border(mut self, width: u16, color: Color) -> Self {
@@ -1049,6 +1075,7 @@ impl Transform {
             && self.quality.is_none()
             && self.auto_quality.is_none()
             && self.animation == AnimationMode::Auto
+            && !self.progressive
             && self.border.is_none()
             && self.radius.is_none()
             && self.pad.is_none()
@@ -1185,6 +1212,9 @@ impl Transform {
         }
         if let Some(anim) = self.animation.as_str() {
             push("anim", &anim);
+        }
+        if self.progressive {
+            push("progressive", &"true");
         }
         if let Some(border) = self.border {
             push("border", &border);

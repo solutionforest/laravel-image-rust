@@ -1092,6 +1092,21 @@ impl Image {
         self.encode_with_icc(format, quality, true)
     }
 
+    /// Encodes the image with a fixed format, quality and progressive flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnsupportedFormat`] or [`Error::Encode`].
+    pub fn encode_with_icc_progressive(
+        &self,
+        format: Format,
+        quality: u8,
+        keep_icc: bool,
+        progressive: bool,
+    ) -> Result<Vec<u8>, Error> {
+        self.encode_with_options(format, quality, keep_icc, progressive)
+    }
+
     /// Encodes the image using an explicit `format` and `quality`.
     ///
     /// When `keep_icc` is false the source ICC profile is dropped (the `icc=strip` /
@@ -1123,6 +1138,76 @@ impl Image {
         }
         self.driver
             .encode_with_icc(&self.rgba, format, quality, icc)
+    }
+
+    /// Encodes with optional progressive/interlaced output. Progressive is supported for JPEG
+    /// and PNG by drivers that expose it (libvips); the pure driver returns an explicit error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnsupportedFormat`] or [`Error::Encode`].
+    pub fn encode_with_options(
+        &self,
+        format: Format,
+        quality: u8,
+        keep_icc: bool,
+        progressive: bool,
+    ) -> Result<Vec<u8>, Error> {
+        if !progressive {
+            return self.encode_with_icc(format, quality, keep_icc);
+        }
+        if !matches!(format, Format::Jpeg | Format::Png) {
+            return Err(Error::UnsupportedFormat(
+                "progressive applies to JPEG and PNG output only".to_owned(),
+            ));
+        }
+        let icc = if keep_icc {
+            self.icc_profile.as_deref()
+        } else {
+            None
+        };
+        if format == Format::Png && quality < 100 && icc.is_none() {
+            return Err(Error::UnsupportedFormat(
+                "interlaced PNG requires lossless output (q=100 or no q)".to_owned(),
+            ));
+        }
+        self.driver
+            .encode_progressive(&self.rgba, format, quality, icc)
+    }
+
+    /// Encodes at a perceptual auto-quality tier with optional progressive/interlaced output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnsupportedFormat`] or [`Error::Encode`].
+    pub fn encode_auto_with_options(
+        &self,
+        format: Format,
+        auto: crate::quality::AutoQuality,
+        keep_icc: bool,
+        progressive: bool,
+    ) -> Result<Vec<u8>, Error> {
+        if !progressive || !crate::quality::supports_search(format) {
+            let quality = if crate::quality::supports_search(format) {
+                return self.encode_auto(format, auto, keep_icc);
+            } else {
+                match auto {
+                    crate::quality::AutoQuality::Eco => 55,
+                    crate::quality::AutoQuality::Standard => 78,
+                    crate::quality::AutoQuality::Best => 92,
+                }
+            };
+            return self.encode_with_options(format, quality, keep_icc, progressive);
+        }
+        let icc = if keep_icc {
+            self.icc_profile.as_deref()
+        } else {
+            None
+        };
+        crate::quality::search(&self.rgba, auto.target(), |quality| {
+            self.driver
+                .encode_progressive(&self.rgba, format, quality, icc)
+        })
     }
 
     /// Encodes the image at a perceptual auto-quality tier (`q=auto*`).

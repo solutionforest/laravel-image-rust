@@ -891,3 +891,38 @@ fn vips_driver_requires_the_feature() {
         assert!(config.resolve_driver().is_ok());
     }
 }
+
+#[test]
+fn border_radius_pad_and_overlay_query_contract() {
+    let transform = Transform::new()
+        .width(10)
+        .border(2, Color::rgb(255, 0, 0))
+        .radius(3)
+        .pad(1, 2, 3, 4)
+        .overlay("logo.png", 50, Position::TopLeft, 4, 5);
+    assert_eq!(
+        transform.query(),
+        "w=10&border=2,ff0000&radius=3&pad=1,2,3,4&overlay=logo.png,50,top-left,4,5"
+    );
+    let (parsed, _) = Transform::parse(
+        "w=10&border=2,ff0000&radius=3&pad=1,2,3,4&overlay=logo.png,50,top-left,4,5",
+    )
+    .unwrap();
+    assert_eq!(parsed.query(), transform.query());
+
+    let padded =
+        Image::create_with_color(4, 4, Color::rgb(10, 20, 30)).pad(1, 2, 3, 4, Color::WHITE);
+    assert_eq!(padded.dimensions(), (10, 8));
+    assert_eq!(
+        *padded.rgba().get_pixel(0, 0),
+        image::Rgba([255, 255, 255, 255])
+    );
+    assert_eq!(
+        *padded.rgba().get_pixel(4, 1),
+        image::Rgba([10, 20, 30, 255])
+    );
+
+    let rounded = Image::create_with_color(10, 10, Color::WHITE).round_corners(3);
+    assert_eq!(rounded.rgba().get_pixel(0, 0)[3], 0);
+    assert_eq!(rounded.rgba().get_pixel(5, 5)[3], 255);
+}

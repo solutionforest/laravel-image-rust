@@ -778,6 +778,77 @@ impl Image {
         }
     }
 
+    /// Expands the canvas around the image with a solid `color` fill (`pad` / `border`).
+    #[must_use]
+    pub fn pad(mut self, top: u32, right: u32, bottom: u32, left: u32, color: Color) -> Self {
+        if top == 0 && right == 0 && bottom == 0 && left == 0 {
+            return self;
+        }
+        let (w, h) = self.rgba.dimensions();
+        let Some(new_w) = w.checked_add(left).and_then(|v| v.checked_add(right)) else {
+            return self;
+        };
+        let Some(new_h) = h.checked_add(top).and_then(|v| v.checked_add(bottom)) else {
+            return self;
+        };
+        let mut canvas = RgbaImage::from_pixel(new_w, new_h, color.to_rgba());
+        let src = self.rgba.as_raw();
+        let dst = canvas.as_mut();
+        let row_bytes = (w as usize) * 4;
+        for y in 0..h {
+            let src_off = (y as usize) * row_bytes;
+            let dst_off = (((y + top) as usize) * (new_w as usize) + (left as usize)) * 4;
+            dst[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+        }
+        self.rgba = canvas;
+        self
+    }
+
+    /// Rounds the output corners to `radius` pixels using an antialiased alpha mask (`radius`).
+    #[must_use]
+    pub fn round_corners(mut self, radius: u32) -> Self {
+        let (w, h) = self.rgba.dimensions();
+        if radius == 0 || w < 2 || h < 2 {
+            return self;
+        }
+        let limit = w.min(h) / 2;
+        let r = radius.min(limit);
+        let rf = r as f32;
+        let raw = self.rgba.as_mut();
+        for y in 0..h {
+            let dy = if y < r {
+                rf - (y as f32 + 0.5)
+            } else if y >= h - r {
+                (y as f32 + 0.5) - (h - r) as f32
+            } else {
+                0.0
+            };
+            for x in 0..w {
+                let dx = if x < r {
+                    rf - (x as f32 + 0.5)
+                } else if x >= w - r {
+                    (x as f32 + 0.5) - (w - r) as f32
+                } else {
+                    0.0
+                };
+                if dx <= 0.0 || dy <= 0.0 {
+                    continue;
+                }
+                let dist = dx.hypot(dy);
+                if dist >= rf + 0.5 {
+                    let off = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                    raw[off + 3] = 0;
+                } else if dist > rf - 0.5 {
+                    let coverage = (rf - dist + 0.5).clamp(0.0, 1.0);
+                    let off = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                    let alpha = f32::from(raw[off + 3]) * coverage;
+                    raw[off + 3] = alpha.round() as u8;
+                }
+            }
+        }
+        self
+    }
+
     /// Sharpens the image (`0..=100`).
     #[must_use]
     pub fn sharpen(mut self, amount: u8) -> Self {

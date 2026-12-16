@@ -15,7 +15,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 [Documentation](https://solutionforest.github.io/laravel-image-rust/) · [Quick start](https://solutionforest.github.io/laravel-image-rust/#quick-start) · [Signed image URLs](https://solutionforest.github.io/laravel-image-rust/#signed-urls)
 
 > **Table of Contents**
-> [Highlights](#highlights) · [Why This Library?](#why-this-library) · [Quick Start](#quick-start) · [Fluent API](#fluent-manipulation-api) · [Dynamic Signed URLs](#dynamic-on-the-fly-signed-urls) · [Image Drivers](#image-drivers) · [Performance](#performance) · [Configuration](#configuration) · [Custom Drivers](#writing-your-own-driver) · [Quality & Testing](#quality--testing)
+> [Highlights](#highlights) · [Why This Library?](#why-this-library) · [Compatibility](#compatibility) · [Quick Start](#quick-start) · [Fluent API](#fluent-manipulation-api) · [Dynamic Signed URLs](#dynamic-on-the-fly-signed-urls) · [Image Drivers](#image-drivers) · [Performance](#performance) · [Configuration](#configuration) · [Custom Drivers](#writing-your-own-driver) · [Quality & Testing](#quality--testing)
 
 ---
 
@@ -44,6 +44,17 @@ Neither official `laravel-rust` (v0.4) nor `go.laravel.com` (v0.4) ships a first
 | `fm=auto` (`Accept` AVIF/WebP negotiation + `Vary: Accept`) | No | No | **Yes** |
 | Pluggable `ImageDriver` & custom `Transformation` hooks | Yes | No | **Yes** |
 | Identical signed URL contract with Laravel Go | No | No | **Yes (shared golden vectors)** |
+
+---
+
+## Compatibility
+
+| `laravel-image-rust` | `laravel-rust` | Rust |
+| --- | --- | --- |
+| `main` (next release) | 0.4 | 1.99+ |
+| `v0.1.0` | 0.2 | 1.99+ |
+
+The library tracks Laravel Rust minor releases; because `laravel-rust` is pre-1.0, each new minor requires a matching library release.
 
 ---
 

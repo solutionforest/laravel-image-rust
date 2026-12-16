@@ -175,7 +175,7 @@ mod tests {
         source.splice(iend..iend, text_chunk);
         let kept = splice(&source, encoded.clone(), Format::Png, MetadataMode::Keep).unwrap();
         assert!(kept.windows(4).any(|w| w == b"tEXt"));
-        let stripped = splice(&source, encoded.clone(), Format::Png, MetadataMode::Strip).unwrap();
+        let stripped = splice(&source, encoded, Format::Png, MetadataMode::Strip).unwrap();
         assert!(!stripped.windows(4).any(|w| w == b"tEXt"));
     }
 }

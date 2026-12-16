@@ -972,6 +972,19 @@ fn metadata_mode_query_contract() {
 }
 
 #[test]
+fn tiff_round_trips_and_parses() {
+    let (parsed, _) = Transform::parse("fm=tiff").unwrap();
+    assert_eq!(parsed.query(), "fm=tiff");
+    let tiff = Image::create_with_color(4, 4, Color::rgb(10, 20, 30))
+        .to_tiff()
+        .to_bytes()
+        .unwrap();
+    assert!(tiff.starts_with(b"II*") || tiff.starts_with(b"MM\0*"));
+    let decoded = Image::from_bytes(&tiff).unwrap();
+    assert_eq!(decoded.dimensions(), (4, 4));
+}
+
+#[test]
 fn border_radius_pad_and_overlay_query_contract() {
     let transform = Transform::new()
         .width(10)

@@ -23,6 +23,8 @@ pub enum Format {
     Gif,
     /// BMP (`image/bmp`, `.bmp`).
     Bmp,
+    /// TIFF (`image/tiff`, `.tiff`).
+    Tiff,
 }
 
 impl Format {
@@ -36,6 +38,7 @@ impl Format {
             Self::Avif => "avif",
             Self::Gif => "gif",
             Self::Bmp => "bmp",
+            Self::Tiff => "tiff",
         }
     }
 
@@ -55,6 +58,7 @@ impl Format {
             Self::Avif => "image/avif",
             Self::Gif => "image/gif",
             Self::Bmp => "image/bmp",
+            Self::Tiff => "image/tiff",
         }
     }
 
@@ -74,6 +78,7 @@ impl Format {
             ImageFormat::Avif => Ok(Self::Avif),
             ImageFormat::Gif => Ok(Self::Gif),
             ImageFormat::Bmp => Ok(Self::Bmp),
+            ImageFormat::Tiff => Ok(Self::Tiff),
             other => Err(Error::UnsupportedFormat(format!("{other:?}"))),
         }
     }
@@ -191,8 +196,9 @@ impl FromStr for Format {
             "avif" => Ok(Self::Avif),
             "gif" => Ok(Self::Gif),
             "bmp" => Ok(Self::Bmp),
+            "tif" | "tiff" => Ok(Self::Tiff),
             other => Err(Error::InvalidParameter(format!(
-                "format must be jpg, png, webp, avif, gif, or bmp, not `{other}`"
+                "format must be jpg, png, webp, avif, gif, bmp, or tiff, not `{other}`"
             ))),
         }
     }

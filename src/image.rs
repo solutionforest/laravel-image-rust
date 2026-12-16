@@ -58,6 +58,8 @@ pub enum Position {
     },
     /// Content-aware saliency focal point (`pos=smart`), resolved at crop time.
     Smart,
+    /// Face-aware focal point (`pos=face`), resolved by the driver or the in-tree heuristic.
+    Face,
 }
 
 impl Position {
@@ -74,7 +76,7 @@ impl Position {
     #[must_use]
     pub fn ratios(self) -> (f64, f64) {
         match self {
-            Self::Center | Self::Smart => (0.5, 0.5),
+            Self::Center | Self::Smart | Self::Face => (0.5, 0.5),
             Self::Top => (0.5, 0.0),
             Self::Bottom => (0.5, 1.0),
             Self::Left => (0.0, 0.5),
@@ -104,6 +106,7 @@ impl FromStr for Position {
             "bottom-left" => Ok(Self::BottomLeft),
             "bottom-right" => Ok(Self::BottomRight),
             "smart" => Ok(Self::Smart),
+            "face" => Ok(Self::Face),
             _ => {
                 let Some((xs, ys)) = trimmed.split_once(',') else {
                     return Err(Error::InvalidParameter(format!(
@@ -140,6 +143,7 @@ impl fmt::Display for Position {
             Self::BottomLeft => f.write_str("bottom-left"),
             Self::BottomRight => f.write_str("bottom-right"),
             Self::Smart => f.write_str("smart"),
+            Self::Face => f.write_str("face"),
             Self::Focal { x, y } => {
                 write!(
                     f,
@@ -643,6 +647,11 @@ impl Image {
 
         let (fx, fy) = if position == Position::Smart {
             smart_focal(&resized)
+        } else if position == Position::Face {
+            self.driver
+                .face_focal(&resized)
+                .or_else(|| face_focal(&resized))
+                .unwrap_or_else(|| smart_focal(&resized))
         } else {
             position.ratios()
         };
@@ -1643,6 +1652,44 @@ fn trim_rgba(src: &RgbaImage, tolerance: u8) -> RgbaImage {
 
 /// Estimates a saliency focal point from edge energy and a mild centre bias.
 #[allow(clippy::suboptimal_flops)]
+fn face_focal(img: &RgbaImage) -> Option<(f64, f64)> {
+    let (width, height) = img.dimensions();
+    if width < 3 || height < 3 {
+        return None;
+    }
+    let grid_w = width.min(48);
+    let grid_h = height.min(48);
+    let total = f64::from(grid_w) * f64::from(grid_h);
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    let mut count = 0.0_f64;
+    for gy in 0..grid_h {
+        let sy = (gy * height / grid_h).min(height - 1);
+        for gx in 0..grid_w {
+            let sx = (gx * width / grid_w).min(width - 1);
+            let [r, g, b, a] = img.get_pixel(sx, sy).0;
+            if a < 128 {
+                continue;
+            }
+            let (rf, gf, bf) = (f64::from(r), f64::from(g), f64::from(b));
+            let cb = 128.0 - 0.168_736 * rf - 0.331_264 * gf + 0.5 * bf;
+            let cr = 128.0 + 0.5 * rf - 0.418_688 * gf - 0.081_312 * bf;
+            if r > 60 && (77.0..=127.0).contains(&cb) && (133.0..=173.0).contains(&cr) {
+                sum_x += (f64::from(gx) + 0.5) / f64::from(grid_w);
+                sum_y += (f64::from(gy) + 0.5) / f64::from(grid_h);
+                count += 1.0;
+            }
+        }
+    }
+    if count <= 0.0 || count / total < 0.005 {
+        return None;
+    }
+    Some((
+        (sum_x / count).clamp(0.0, 1.0),
+        (sum_y / count).clamp(0.0, 1.0),
+    ))
+}
+
 fn smart_focal(img: &RgbaImage) -> (f64, f64) {
     let (width, height) = img.dimensions();
     if width < 3 || height < 3 {
@@ -1680,11 +1727,11 @@ fn smart_focal(img: &RgbaImage) -> (f64, f64) {
                 + at(gx + 1, gy - 1).mul_add(-1.0, at(gx + 1, gy + 1));
             let energy = gx0.hypot(gy0);
             let nx_f = f64::from(gx) / f64::from(grid_w);
-            let center_bias = 1.0 - 0.3 * ((nx_f - 0.5).hypot(nx - 0.5) * 2.0).min(1.0);
+            let center_bias = 0.3_f64.mul_add(-((nx_f - 0.5).hypot(nx - 0.5) * 2.0).min(1.0), 1.0);
             let weight = f64::from(energy) * center_bias;
             if weight > 0.0 {
-                sum_x += nx_f * weight;
-                sum_y += nx * weight;
+                sum_x = nx_f.mul_add(weight, sum_x);
+                sum_y = nx.mul_add(weight, sum_y);
                 sum_weight += weight;
             }
         }

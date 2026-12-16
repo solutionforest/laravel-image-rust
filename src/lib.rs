@@ -42,6 +42,7 @@ mod format;
 mod icc;
 mod image;
 mod memcache;
+mod metadata;
 mod quality;
 mod quantize;
 mod remote;
@@ -72,7 +73,9 @@ pub use crate::route::{
     ImageResponse, preset_url, show, signed_preset_url, signed_url, signed_url_until, srcset,
     srcset_dpr, url, url_until,
 };
-pub use crate::transform::{AnimationMode, Fit, Transform, Trim, normalize_path, sign, verify};
+pub use crate::transform::{
+    AnimationMode, Fit, MetadataMode, Transform, Trim, normalize_path, sign, verify,
+};
 #[cfg(feature = "vips")]
 pub use crate::vips::VipsDriver;
 

@@ -962,6 +962,16 @@ fn face_position_uses_skin_region_and_parses() {
 }
 
 #[test]
+fn metadata_mode_query_contract() {
+    let (parsed, _) = Transform::parse("metadata=keep").unwrap();
+    assert_eq!(parsed.metadata_mode(), laravel_image::MetadataMode::Keep);
+    assert_eq!(parsed.query(), "metadata=keep");
+    let (parsed, _) = Transform::parse("metadata=copyright").unwrap();
+    assert_eq!(parsed.query(), "metadata=copyright");
+    assert!(Transform::parse("metadata=bogus").is_err());
+}
+
+#[test]
 fn border_radius_pad_and_overlay_query_contract() {
     let transform = Transform::new()
         .width(10)

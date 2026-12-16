@@ -20,7 +20,7 @@ use crate::{Error, ImageConfig};
 type HmacSha256 = Hmac<Sha256>;
 
 /// Canonical parameter serialization order shared with `solutionforest/laravel-image-go`.
-const PARAM_ORDER: [&str; 29] = [
+const PARAM_ORDER: [&str; 30] = [
     "w",
     "h",
     "dpr",
@@ -44,6 +44,7 @@ const PARAM_ORDER: [&str; 29] = [
     "icc",
     "anim",
     "progressive",
+    "metadata",
     "border",
     "radius",
     "pad",
@@ -285,6 +286,18 @@ fn apply_param(transform: &mut Transform, key: &str, val: &str) -> Result<(), Er
                 other => {
                     return Err(Error::InvalidParameter(format!(
                         "progressive must be true or false, not `{other}`"
+                    )));
+                }
+            };
+        }
+        "metadata" => {
+            transform.metadata = match val.trim().to_ascii_lowercase().as_str() {
+                "strip" | "none" => MetadataMode::Strip,
+                "copyright" => MetadataMode::Copyright,
+                "keep" => MetadataMode::Keep,
+                other => {
+                    return Err(Error::InvalidParameter(format!(
+                        "metadata must be strip, copyright, or keep, not `{other}`"
                     )));
                 }
             };
@@ -643,6 +656,30 @@ fn parse_overlay(value: &str) -> Result<Overlay, Error> {
     })
 }
 
+/// Metadata preservation mode (`metadata=...`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MetadataMode {
+    /// Strip EXIF/GPS/XMP/IPTC/C2PA metadata (default).
+    #[default]
+    Strip,
+    /// Preserve attribution-only metadata (C2PA/APP11, IPTC/APP13, XMP; not full EXIF).
+    Copyright,
+    /// Preserve source EXIF/XMP/IPTC/C2PA segments on JPEG/PNG output.
+    Keep,
+}
+
+impl MetadataMode {
+    /// Canonical query value, or `None` for the default (`Strip`).
+    #[must_use]
+    pub const fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Strip => None,
+            Self::Copyright => Some("copyright"),
+            Self::Keep => Some("keep"),
+        }
+    }
+}
+
 /// Builds a canonical query string and HMAC-SHA256 signature for on-the-fly dynamic URLs.
 ///
 /// ```
@@ -688,6 +725,7 @@ pub struct Transform {
     strip_icc: Option<bool>,
     animation: AnimationMode,
     progressive: bool,
+    metadata: MetadataMode,
     border: Option<Border>,
     radius: Option<u16>,
     pad: Option<[u16; 4]>,
@@ -925,6 +963,19 @@ impl Transform {
         self.progressive
     }
 
+    /// Sets the metadata preservation mode (`metadata=strip|copyright|keep`).
+    #[must_use]
+    pub const fn metadata(mut self, mode: MetadataMode) -> Self {
+        self.metadata = mode;
+        self
+    }
+
+    /// Configured metadata preservation mode.
+    #[must_use]
+    pub const fn metadata_mode(&self) -> MetadataMode {
+        self.metadata
+    }
+
     /// Draws a solid border of `width` pixels in `color` around the output (`border`).
     #[must_use]
     pub const fn border(mut self, width: u16, color: Color) -> Self {
@@ -1079,6 +1130,7 @@ impl Transform {
             && self.auto_quality.is_none()
             && self.animation == AnimationMode::Auto
             && !self.progressive
+            && self.metadata == MetadataMode::Strip
             && self.border.is_none()
             && self.radius.is_none()
             && self.pad.is_none()
@@ -1218,6 +1270,9 @@ impl Transform {
         }
         if self.progressive {
             push("progressive", &"true");
+        }
+        if let Some(metadata) = self.metadata.as_str() {
+            push("metadata", &metadata);
         }
         if let Some(border) = self.border {
             push("border", &border);

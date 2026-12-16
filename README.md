@@ -28,6 +28,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 - **Expiring links, named URL presets & `srcset`** — optional signed `exp=<unix>` expiry, `p=<name>` presets from `IMAGE_PRESETS`, an `IMAGE_PRESETS_ONLY` lockdown mode, and width/DPR `srcset` helpers.
 - **Production guardrails built in** — constant-time HMAC-SHA256 signature verification, strict query whitelist, pre-decode pixel limits (`IMAGE_MAX_PIXELS`), disk derivative caching, weak `ETag` + `304 Not Modified`, singleflight deduplication, core-bounded concurrency, and `laravel image:clear`.
 - **TinyPNG & Cloudflare Images parity** — perceptual `q=auto*` (SSIMULACRA2), MIT palette-quantized PNG (≥50% smaller on UI/icon PNGs, transparency preserved), `pos=smart` saliency cropping, `trim`, opt-in `Cache-Tag`/`Surrogate-Key` purge headers, and a ThumbHash LQIP helper.
+- **Addon/plugin API** — register named post-transform plugins (`addon=<name>` / `addon_opt`) for background removal sidecars, ML hooks, or brand-specific effects without changing the core.
 - **Cross-language contract** — shares `contracts/golden-vectors.json` with [`solutionforest/laravel-image-go`](https://github.com/solutionforest/laravel-image-go), so Rust and Go services behind the same CDN generate and verify identical signed URLs.
 
 ---
@@ -51,6 +52,7 @@ Neither official `laravel-rust` (v0.4) nor `go.laravel.com` (v0.4) ships a first
 
 | `laravel-image-rust` | `laravel-rust` | Rust |
 | --- | --- | --- |
+| `v0.3.0` | 0.4 | 1.99+ |
 | `v0.2.0` | 0.4 | 1.99+ |
 | `v0.1.0` | 0.2 | 1.99+ |
 

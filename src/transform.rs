@@ -10,7 +10,7 @@ use std::str::FromStr;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-use crate::color::Background;
+use crate::color::{Background, Color};
 use crate::filters::Filter;
 use crate::format::{Format, OutputFormat};
 use crate::image::{CropRect, Flip, Image, Position, hex_prefix, scaled_size};
@@ -20,7 +20,7 @@ use crate::{Error, ImageConfig};
 type HmacSha256 = Hmac<Sha256>;
 
 /// Canonical parameter serialization order shared with `solutionforest/laravel-image-go`.
-const PARAM_ORDER: [&str; 23] = [
+const PARAM_ORDER: [&str; 27] = [
     "w",
     "h",
     "dpr",
@@ -43,6 +43,10 @@ const PARAM_ORDER: [&str; 23] = [
     "q",
     "icc",
     "anim",
+    "border",
+    "radius",
+    "pad",
+    "overlay",
     "exp",
 ];
 
@@ -266,6 +270,27 @@ fn apply_param(transform: &mut Transform, key: &str, val: &str) -> Result<(), Er
                 )));
             }
         },
+        "border" => transform.border = Some(parse_border(val)?),
+        "radius" => {
+            let radius: u16 = parse_num(key, val)?;
+            if radius > 1000 {
+                return Err(Error::InvalidParameter(
+                    "radius must be between 0 and 1000".to_owned(),
+                ));
+            }
+            transform.radius = (radius > 0).then_some(radius);
+        }
+        "pad" => {
+            let pad = parse_pad(val)?;
+            if pad != [0; 4] {
+                transform.pad = Some(pad);
+            }
+        }
+        "overlay" => {
+            let overlay = parse_overlay(val)?;
+            normalize_path(&overlay.path)?;
+            transform.overlay = Some(overlay);
+        }
         "exp" => {
             let exp: u64 = parse_num(key, val)?;
             if exp == 0 {
@@ -410,6 +435,183 @@ impl AnimationMode {
     }
 }
 
+/// Border drawn around the transformed image (`border=<width>[,<hex>]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Border {
+    width: u16,
+    color: Color,
+}
+
+impl fmt::Display for Border {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.color == Color::WHITE {
+            write!(f, "{}", self.width)
+        } else {
+            write!(f, "{},{}", self.width, Background::Color(self.color))
+        }
+    }
+}
+
+/// Overlay image placement (`overlay=<path>[,<opacity>[,<anchor>[,<x>,<y>]]]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Overlay {
+    path: String,
+    opacity: u8,
+    position: Position,
+    x: i32,
+    y: i32,
+}
+
+impl fmt::Display for Overlay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.opacity == 100
+            && self.position == Position::BottomRight
+            && self.x == 0
+            && self.y == 0
+        {
+            f.write_str(&self.path)
+        } else {
+            write!(
+                f,
+                "{},{},{},{},{}",
+                self.path, self.opacity, self.position, self.x, self.y
+            )
+        }
+    }
+}
+
+/// Parses `border=<width>[,<color>]`.
+fn parse_border(value: &str) -> Result<Border, Error> {
+    let mut parts = value.split(',');
+    let width_text = parts.next().unwrap_or("").trim();
+    let width: u16 = width_text.parse().map_err(|_| {
+        Error::InvalidParameter("border width must be an integer between 1 and 1000".to_owned())
+    })?;
+    if !(1..=1000).contains(&width) {
+        return Err(Error::InvalidParameter(
+            "border width must be between 1 and 1000".to_owned(),
+        ));
+    }
+    let color = match parts.next() {
+        Some(text) => match text.trim().parse::<Background>()? {
+            Background::Color(color) => color,
+            Background::Dominant => {
+                return Err(Error::InvalidParameter(
+                    "border color must be a hex color or transparent".to_owned(),
+                ));
+            }
+        },
+        None => Color::WHITE,
+    };
+    if parts.next().is_some() {
+        return Err(Error::InvalidParameter(
+            "border must be `<width>` or `<width>,<color>`".to_owned(),
+        ));
+    }
+    Ok(Border { width, color })
+}
+
+/// Parses `pad=<all>|<v>,<h>|<t>,<r>,<b>,<l>` with each value `0..=1000`.
+fn parse_pad(value: &str) -> Result<[u16; 4], Error> {
+    let mut parts = value.split(',');
+    let mut nums = [0_u16; 4];
+    let mut count = 0;
+    for part in &mut parts {
+        let text = part.trim();
+        if text.is_empty() {
+            return Err(Error::InvalidParameter(
+                "pad values must be integers between 0 and 1000".to_owned(),
+            ));
+        }
+        let n: u16 = text.parse().map_err(|_| {
+            Error::InvalidParameter("pad values must be integers between 0 and 1000".to_owned())
+        })?;
+        if n > 1000 {
+            return Err(Error::InvalidParameter(
+                "pad values must be between 0 and 1000".to_owned(),
+            ));
+        }
+        if count < 4 {
+            nums[count] = n;
+        }
+        count += 1;
+    }
+    match count {
+        1 => Ok([nums[0]; 4]),
+        2 => Ok([nums[0], nums[1], nums[0], nums[1]]),
+        4 => Ok(nums),
+        _ => Err(Error::InvalidParameter(
+            "pad must have 1, 2, or 4 comma-separated values".to_owned(),
+        )),
+    }
+}
+
+/// Parses `overlay=<path>[,<opacity>[,<anchor>[,<x>,<y>]]]`.
+fn parse_overlay(value: &str) -> Result<Overlay, Error> {
+    let parts: Vec<&str> = value.split(',').collect();
+    if parts.is_empty() || parts.len() > 5 {
+        return Err(Error::InvalidParameter(
+            "overlay must be `<path>[,<opacity>[,<anchor>[,<x>,<y>]]]`".to_owned(),
+        ));
+    }
+    let path = parts[0].trim();
+    if path.is_empty() {
+        return Err(Error::InvalidParameter(
+            "overlay path must not be empty".to_owned(),
+        ));
+    }
+    let opacity = if let Some(text) = parts.get(1) {
+        let value: u8 = text.trim().parse().map_err(|_| {
+            Error::InvalidParameter("overlay opacity must be between 0 and 100".to_owned())
+        })?;
+        if value > 100 {
+            return Err(Error::InvalidParameter(
+                "overlay opacity must be between 0 and 100".to_owned(),
+            ));
+        }
+        value
+    } else {
+        100
+    };
+    let position = if let Some(text) = parts.get(2) {
+        let position: Position = text.trim().parse()?;
+        if matches!(position, Position::Focal { .. } | Position::Smart) {
+            return Err(Error::InvalidParameter(
+                "overlay anchor must be center/top/bottom/left/right or a corner".to_owned(),
+            ));
+        }
+        position
+    } else {
+        Position::BottomRight
+    };
+    let x = if let Some(text) = parts.get(3) {
+        text.trim().parse::<i32>().map_err(|_| {
+            Error::InvalidParameter("overlay x offset must be an integer".to_owned())
+        })?
+    } else {
+        0
+    };
+    let y = if let Some(text) = parts.get(4) {
+        text.trim().parse::<i32>().map_err(|_| {
+            Error::InvalidParameter("overlay y offset must be an integer".to_owned())
+        })?
+    } else {
+        0
+    };
+    if x.unsigned_abs() > 10_000 || y.unsigned_abs() > 10_000 {
+        return Err(Error::InvalidParameter(
+            "overlay offsets must be between -10000 and 10000".to_owned(),
+        ));
+    }
+    Ok(Overlay {
+        path: path.to_owned(),
+        opacity,
+        position,
+        x,
+        y,
+    })
+}
+
 /// Builds a canonical query string and HMAC-SHA256 signature for on-the-fly dynamic URLs.
 ///
 /// ```
@@ -453,6 +655,10 @@ pub struct Transform {
     auto_quality: Option<AutoQuality>,
     strip_icc: Option<bool>,
     animation: AnimationMode,
+    border: Option<Border>,
+    radius: Option<u16>,
+    pad: Option<[u16; 4]>,
+    overlay: Option<Overlay>,
     expires_at: Option<u64>,
 }
 
@@ -649,6 +855,57 @@ impl Transform {
         self
     }
 
+    /// Draws a solid border of `width` pixels in `color` around the output (`border`).
+    #[must_use]
+    pub const fn border(mut self, width: u16, color: Color) -> Self {
+        self.border = Some(Border { width, color });
+        self
+    }
+
+    /// Rounds the output corners with `radius` pixels (`radius`).
+    #[must_use]
+    pub fn radius(mut self, radius: u16) -> Self {
+        self.radius = (radius > 0).then_some(radius);
+        self
+    }
+
+    /// Adds transparent/background padding around the output (`pad=t,r,b,l`).
+    #[must_use]
+    pub const fn pad(mut self, top: u16, right: u16, bottom: u16, left: u16) -> Self {
+        if top != 0 || right != 0 || bottom != 0 || left != 0 {
+            self.pad = Some([top, right, bottom, left]);
+        }
+        self
+    }
+
+    /// Places an overlay image from the source disk (`overlay=<path>,...`).
+    #[must_use]
+    pub fn overlay(
+        mut self,
+        path: impl Into<String>,
+        opacity: u8,
+        position: Position,
+        x: i32,
+        y: i32,
+    ) -> Self {
+        self.overlay = Some(Overlay {
+            path: path.into(),
+            opacity: opacity.min(100),
+            position,
+            x,
+            y,
+        });
+        self
+    }
+
+    /// Overlay asset path, opacity, anchor, and offset when `overlay` was requested.
+    #[must_use]
+    pub fn overlay_asset(&self) -> Option<(&str, u8, Position, i32, i32)> {
+        self.overlay
+            .as_ref()
+            .map(|o| (o.path.as_str(), o.opacity, o.position, o.x, o.y))
+    }
+
     /// Sets the signed URL expiry as a unix timestamp (`exp`). The value is bound into the HMAC;
     /// the dynamic route returns `403` once it passes and caps `Cache-Control` to the remainder.
     #[must_use]
@@ -737,6 +994,10 @@ impl Transform {
             && self.quality.is_none()
             && self.auto_quality.is_none()
             && self.animation == AnimationMode::Auto
+            && self.border.is_none()
+            && self.radius.is_none()
+            && self.pad.is_none()
+            && self.overlay.is_none()
     }
 
     /// Computes the size this transform will resize to, expressed in the *decoded* image's frame
@@ -777,6 +1038,7 @@ impl Transform {
         self.query_with(false)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn query_with(&self, include_exp: bool) -> String {
         let mut out = String::new();
         let mut push = |key: &str, val: &dyn fmt::Display| {
@@ -865,6 +1127,25 @@ impl Transform {
         }
         if let Some(anim) = self.animation.as_str() {
             push("anim", &anim);
+        }
+        if let Some(border) = self.border {
+            push("border", &border);
+        }
+        if let Some(radius) = self.radius {
+            push("radius", &radius);
+        }
+        if let Some(pad) = self.pad {
+            if pad[0] == pad[1] && pad[1] == pad[2] && pad[2] == pad[3] {
+                push("pad", &pad[0]);
+            } else {
+                push(
+                    "pad",
+                    &format!("{},{},{},{}", pad[0], pad[1], pad[2], pad[3]),
+                );
+            }
+        }
+        if let Some(overlay) = &self.overlay {
+            push("overlay", overlay);
         }
         if include_exp && let Some(exp) = self.expires_at {
             push("exp", &exp);
@@ -1069,6 +1350,7 @@ impl Transform {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_inner(&self, mut image: Image, max_pixels: Option<u64>) -> Result<Image, Error> {
         let bg = self.background.unwrap_or_default();
 
@@ -1168,6 +1450,40 @@ impl Transform {
         }
         for &filter in &self.filters {
             image = image.filter(filter);
+        }
+
+        // 5. Padding, border and rounded corners. Applied last so they frame the finished image.
+        if self.pad.is_some() || self.border.is_some() || self.radius.is_some() {
+            let [top, right, bottom, left] = self.pad.unwrap_or([0; 4]);
+            let border = self.border.map_or(0, |b| b.width);
+            let extra_w = u64::from(left)
+                .saturating_add(u64::from(right))
+                .saturating_add(u64::from(border).saturating_mul(2));
+            let extra_h = u64::from(top)
+                .saturating_add(u64::from(bottom))
+                .saturating_add(u64::from(border).saturating_mul(2));
+            let out_w = u64::from(image.width()).saturating_add(extra_w);
+            let out_h = u64::from(image.height()).saturating_add(extra_h);
+            if let Some(limit) = max_pixels
+                && out_w.saturating_mul(out_h) > limit
+            {
+                return Err(Error::TooLarge {
+                    width: u32::try_from(out_w).unwrap_or(u32::MAX),
+                    height: u32::try_from(out_h).unwrap_or(u32::MAX),
+                    max_pixels: limit,
+                });
+            }
+            if self.pad.is_some() {
+                let fill = bg.resolve(image.rgba());
+                image = image.pad(top.into(), right.into(), bottom.into(), left.into(), fill);
+            }
+            if let Some(border) = self.border {
+                let w = u32::from(border.width);
+                image = image.pad(w, w, w, w, border.color);
+            }
+            if let Some(radius) = self.radius {
+                image = image.round_corners(u32::from(radius));
+            }
         }
 
         Ok(image)

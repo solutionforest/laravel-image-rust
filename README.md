@@ -230,6 +230,10 @@ flowchart LR
 | `anim` | `first` | Explicitly flatten an animated GIF/WebP to its first frame. Without it, identity requests serve the animated original verbatim and GIF→GIF resizes keep every frame |
 | `p` | a name from `IMAGE_PRESETS` | Expands the named preset first; explicit params override it |
 | `exp` | positive unix timestamp | Optional expiry bound into the HMAC; `403` once passed |
+| `border` | `<width>[,<color>]` | Draw a solid border (`1..=1000` px) in a hex/`transparent` color (default white) around the output |
+| `radius` | `0..=1000` | Round the output corners with an anti-aliased alpha mask |
+| `pad` | `<all>` or `<v>,<h>` or `<t>,<r>,<b>,<l>` | Expand the canvas around the output using the `bg` color (default transparent) |
+| `overlay` | `<path>[,<opacity>[,<anchor>[,<x>,<y>]]]` | Place an overlay asset from the source disk (signed URLs only; not supported on animated output) |
 | `s` | 32-char lowercase hex | Required truncated HMAC-SHA256 signature |
 
 ### Expiring Links, Named Presets & `srcset`

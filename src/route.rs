@@ -371,11 +371,27 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
         .into());
     }
 
+    let overlay_asset = transform
+        .overlay_asset()
+        .map(|(p, o, pos, x, y)| (p.to_owned(), o, pos, x, y));
+    let overlay_version = if let Some((overlay_path, ..)) = &overlay_asset {
+        let (overlay_size, overlay_modified) =
+            source_metadata(mem_limit, &source, overlay_path).await?;
+        if overlay_size > MAX_SOURCE_BYTES {
+            return Err(Error::FileTooLarge {
+                max_size: MAX_SOURCE_BYTES,
+            }
+            .into());
+        }
+        overlay_size.wrapping_mul(1_000_003) ^ overlay_modified
+    } else {
+        0
+    };
+
     let strip_icc = transform.effective_strip_icc(config.strip_icc);
     let key_hash = cache_hash(
         &path,
-        source_size,
-        modified,
+        (source_size, modified, overlay_version),
         &transform,
         output_format,
         &quality_key,
@@ -533,8 +549,7 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
     } else {
         cache_hash(
             &path,
-            source_size,
-            modified,
+            (source_size, modified, overlay_version),
             &transform,
             serve_format,
             &quality_key,
@@ -601,6 +616,17 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
 
     let transform_clone = transform.clone();
     let decode_target = transform.decode_target();
+    if matches!(job, Job::GifFrames | Job::WebpToGif) && overlay_asset.is_some() {
+        return Err(Error::UnsupportedFormat(
+            "overlay is not supported on animated images; add anim=first to flatten it".to_owned(),
+        )
+        .into());
+    }
+    let overlay_bytes = if let Some((overlay_path, ..)) = &overlay_asset {
+        Some(source.get(overlay_path).await.map_err(map_storage_error)?)
+    } else {
+        None
+    };
     // Build (or fetch the cached) driver once per request; `IMAGE_DRIVER` selects pure vs libvips.
     let driver = config.resolve_driver()?;
 
@@ -623,9 +649,20 @@ pub async fn show(Params(raw_path): Params<String>, request: Request) -> laravel
                     &raw_bytes,
                     max_pixels,
                     decode_target,
-                    driver,
+                    Arc::clone(&driver),
                 )?;
-                let processed = transform_clone.apply_with_limit(image, max_pixels)?;
+                let mut processed = transform_clone.apply_with_limit(image, max_pixels)?;
+                if let (Some((_, opacity, position, x, y)), Some(overlay_raw)) =
+                    (&overlay_asset, overlay_bytes.as_ref())
+                {
+                    let overlay_image = Image::from_bytes_with_limit_and_hint_and_driver(
+                        overlay_raw,
+                        max_pixels,
+                        None,
+                        driver,
+                    )?;
+                    processed = processed.place(&overlay_image, *position, *x, *y, *opacity);
+                }
                 match auto_quality {
                     Some(auto) => processed.encode_auto(serve_format, auto, !strip_icc),
                     // PNG is palette-quantized only when the URL asks for it (q=1..99 or
@@ -903,8 +940,7 @@ fn verification_keys(config: &ImageConfig) -> Result<Vec<String>, Error> {
 
 fn cache_hash(
     path: &str,
-    size: u64,
-    modified: u64,
+    metadata: (u64, u64, u64),
     transform: &Transform,
     format: Format,
     quality_key: &str,
@@ -913,8 +949,9 @@ fn cache_hash(
     let mut hasher = Sha256::new();
     hasher.update(path.as_bytes());
     hasher.update(b"\0");
-    hasher.update(size.to_le_bytes());
-    hasher.update(modified.to_le_bytes());
+    hasher.update(metadata.0.to_le_bytes());
+    hasher.update(metadata.1.to_le_bytes());
+    hasher.update(metadata.2.to_le_bytes());
     hasher.update(transform.cache_query().as_bytes());
     hasher.update(b"\0");
     hasher.update(format.as_str().as_bytes());

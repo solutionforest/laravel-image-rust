@@ -83,6 +83,8 @@ The package name is `solutionforest-laravel-image`; the library is imported as `
 
 > To track unreleased changes on `main`, use `solutionforest-laravel-image = { git = "https://github.com/solutionforest/laravel-image-rust" }` instead.
 
+> **Optional background removal** — [Add the ONNX addon](#add-background-removal) for transparent cut-outs or solid backgrounds.
+>
 > **Optional libvips driver:** add `features = ["vips"]` and set `IMAGE_DRIVER=vips` for faster cold thumbnails and AVIF. See [Image Drivers](#image-drivers).
 >
 > **Optional lossy WebP encoding:** enable `--features webp-lossy` (uses BSD-3-Clause `libwebp`, requires a C compiler). Default pure-Rust WebP uses lossless encoding, and AVIF encoding is built in via pure-Rust `ravif`.
@@ -507,28 +509,75 @@ let tinted = img.transform(&RedTint)?;
 
 ## Addons & plugins
 
-Optional capabilities (such as background removal via a sidecar/model, branded filters or custom ML post-processing) can be registered as named addons without adding dependencies to the core library:
+### Add background removal
+
+Use `addon=rmbg` to cut out a subject locally. The optional `solutionforest-laravel-image-rmbg` crate lives in [`addons/rmbg`](https://github.com/solutionforest/laravel-image-rust/tree/main/addons/rmbg). Only applications that add it depend on `ort`. The build downloads neither the ONNX Runtime library nor model weights.
+
+**Install both crates from the same source.** Until the addon's first crates.io release, use these entries in your application's `Cargo.toml` so both crates share the same addon registry.
+
+```toml
+[dependencies]
+solutionforest-laravel-image = { git = "https://github.com/solutionforest/laravel-image-rust" }
+solutionforest-laravel-image-rmbg = { git = "https://github.com/solutionforest/laravel-image-rust" }
+```
+
+Once the addon is published, applications using core 0.3 from crates.io can run `cargo add solutionforest-laravel-image-rmbg`.
+
+**Set up the server.** Install a matching [ONNX Runtime CPU release](https://github.com/microsoft/onnxruntime/releases) (1.31 or newer, tested with 1.31.1) and download [u2netp.onnx](https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx). Point the application process at both local files.
+
+```sh
+export RMBG_RUNTIME=/opt/onnxruntime/lib/libonnxruntime.so.1.31.1
+export RMBG_MODEL=/opt/models/u2netp.onnx
+```
+
+The default `RMBG_PRESET=u2net` takes 320×320 inputs for U2-Net or U2Netp. For 1024×1024 exports, choose `isnet`, `isnet_anime` or `birefnet` (logits) to match the model. Check the license for the specific weights you deploy. The [U-2-Net project](https://github.com/xuebinqin/U-2-Net) uses Apache-2.0. [BRIA RMBG-1.4](https://huggingface.co/briaai/RMBG-1.4) requires separate terms for commercial use.
+
+**Register once at boot**, before other code initializes ONNX Runtime. Each session loads a copy of the model. `RMBG_SESSIONS` limits concurrent inferences and `RMBG_INTRA_THREADS` sets CPU threads per session. Both default to 1 and accept 1–64.
+
+```rust
+use std::sync::Arc;
+use laravel_image::{Format, Transform, register_addon, url};
+use laravel_image_rmbg::RmbgAddon;
+
+register_addon(Arc::new(RmbgAddon::from_env()?))?;
+
+// In a request handler, sign a transparent PNG with a soft edge.
+let cutout = Transform::new().format(Format::Png).addon("rmbg", "threshold=10");
+let signed = url("photos/shoe.jpg", &cutout)?;
+```
+
+Pass `""` for the default soft mask or combine options with commas. The URL helper encodes and signs them, for example `addon=rmbg&addon_opt=threshold%3D100%2Cbinary%3Dtrue`. For a white JPEG in the fluent API, use `image.apply_addon("rmbg", "bg=ffffff")?.to_jpeg()`.
+
+| Option | Effect |
+| --- | --- |
+| `threshold=0`–`255` | Clear mask values at or below the threshold and rescale the rest. Defaults to 0 for soft masks. |
+| `binary=true` | Keep source alpha above the threshold (default 128) and clear the rest. Defaults to `false`. |
+| `bg=ffffff` | Composite onto an opaque six-digit RGB color. Omit for transparency. |
+
+Use `fm=png` or `fm=webp` to preserve transparency. JPEG drops alpha and `fm=auto` can fall back to JPEG. For animated sources, set `anim=first`. After changing models, restart workers and clear cached derivatives with `laravel image:clear`. The model file is outside the URL cache key.
+
+### Write a custom addon
+
+Register a named `ImageAddon` for custom post-processing. The route runs it after transforms and overlays, before encoding. The derivative cache and metrics apply automatically. Unknown addons return `400`.
 
 ```rust
 use std::sync::Arc;
 use laravel_image::{Error, Image, ImageAddon, register_addon};
 
 #[derive(Debug)]
-struct RemoveBg;
+struct Monochrome;
 
-impl ImageAddon for RemoveBg {
-    fn name(&self) -> &str { "removebg" }
-    fn apply(&self, image: Image, options: &str) -> Result<Image, Error> {
-        // Call your sidecar/model here and return an image with alpha.
-        let _ = options;
-        Ok(image)
+impl ImageAddon for Monochrome {
+    fn name(&self) -> &str { "mono" }
+    fn apply(&self, image: Image, _options: &str) -> Result<Image, Error> {
+        Ok(image.grayscale())
     }
 }
 
-register_addon(Arc::new(RemoveBg))?;
+register_addon(Arc::new(Monochrome))?;
 ```
 
-Enable it with the signed URL `addon=removebg` plus optional `addon_opt=<percent-encoded value>` (for example `addon=removebg&addon_opt=mode%3Dfast`), or fluently with `Image::apply_addon("removebg", "mode=fast")`. Addons run after the standard transform/overlay and before encoding; the derivative cache and metrics apply automatically. Unknown addons return `400`, and animated output requires `anim=first` when an addon is selected. Addon plugins are opt-in at runtime: register them at boot, keep heavy sidecars/queues outside request hot paths, and cache the result.
+Use `addon=mono` in a signed URL or call `image.apply_addon("mono", "")?`. The optional `addon_opt` parameter reaches `apply` as a decoded string.
 
 ## Observability, warming & shared cache
 

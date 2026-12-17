@@ -1,0 +1,20 @@
+[package]
+name = "solutionforest-laravel-image-rmbg"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "ONNX background removal addon for Laravel Image"
+license = "MIT"
+repository = "https://github.com/solutionforest/laravel-image-rust"
+
+[lib]
+name = "laravel_image_rmbg"
+
+[dependencies]
+solutionforest-laravel-image = { path = "../..", version = "0.3" }
+fast_image_resize = { version = "6.2", features = ["image"] }
+image = { version = "0.25.10", default-features = false }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+
+[lints]
+workspace = true

@@ -53,6 +53,7 @@ workspace = true
 
 [workspace]
 members = ["addons/rmbg"]
+default-members = ["addons/rmbg"]
 
 [workspace.lints.rust]
 unsafe_code = "deny"

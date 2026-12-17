@@ -16,6 +16,7 @@ use crate::icc::SourceIcc;
 use crate::image::{Image, hex_prefix};
 use crate::memcache;
 use crate::metrics;
+use crate::sharedcache;
 use crate::transform::{
     AnimationMode, MetadataMode, Transform, normalize_path, sign, valid_preset_name, verify,
 };
@@ -472,7 +473,7 @@ async fn show_inner(
         vary_hints,
         cache_tags: cache_tags.clone(),
     };
-    let mut served = load_alias(&cache, mem_limit, &alias_path)
+    let mut served = load_alias(&cache, &config, &alias_path)
         .await
         .unwrap_or_else(|| Alias {
             format: output_format,
@@ -490,14 +491,14 @@ async fn show_inner(
             cache_tags.as_deref(),
         ));
     }
-    if let Some(response) = serve_from_cache(&cache, mem_limit, &serve_ctx, &served).await {
+    if let Some(response) = serve_from_cache(&cache, &serve_ctx, &served).await {
         return Ok(response);
     }
 
     metrics::record_cache_miss();
     let _flight_guard = acquire_flight(&key_hash).await;
     // A concurrent winner may have written the alias and derivative while we waited.
-    if let Some(alias) = load_alias(&cache, mem_limit, &alias_path).await
+    if let Some(alias) = load_alias(&cache, &config, &alias_path).await
         && alias.hash != served.hash
     {
         served = alias;
@@ -513,7 +514,7 @@ async fn show_inner(
             ));
         }
     }
-    if let Some(response) = serve_from_cache(&cache, mem_limit, &serve_ctx, &served).await {
+    if let Some(response) = serve_from_cache(&cache, &serve_ctx, &served).await {
         return Ok(response);
     }
 
@@ -637,9 +638,9 @@ async fn show_inner(
         hash: serve_hash.clone(),
     };
     if serve_hash != key_hash
-        && let Some(response) = serve_from_cache(&cache, mem_limit, &serve_ctx, &served_alias).await
+        && let Some(response) = serve_from_cache(&cache, &serve_ctx, &served_alias).await
     {
-        store_alias(&cache, mem_limit, &alias_path, &served_alias).await;
+        store_alias(&cache, &config, &alias_path, &served_alias).await;
         return Ok(response);
     }
 
@@ -665,9 +666,10 @@ async fn show_inner(
             _ => raw_bytes,
         };
         if serve_hash != key_hash {
-            store_alias(&cache, mem_limit, &alias_path, &served_alias).await;
+            store_alias(&cache, &config, &alias_path, &served_alias).await;
         }
         memcache::put(mem_limit, &serve_file, bytes.clone());
+        sharedcache::put(&config, &serve_file, &bytes).await;
         let _ = cache.put(&serve_file, bytes.clone()).await;
         return Ok(cached_response(
             bytes,
@@ -792,9 +794,10 @@ async fn show_inner(
     metrics::record_transform();
     let bytes = Bytes::from(encoded);
     if serve_hash != key_hash {
-        store_alias(&cache, mem_limit, &alias_path, &served_alias).await;
+        store_alias(&cache, &config, &alias_path, &served_alias).await;
     }
     memcache::put(mem_limit, &serve_file, bytes.clone());
+    sharedcache::put(&config, &serve_file, &bytes).await;
     let _ = cache.put(&serve_file, bytes.clone()).await;
 
     Ok(cached_response(
@@ -1007,16 +1010,24 @@ fn parse_alias(bytes: &[u8]) -> Option<Alias> {
     })
 }
 
-/// Loads an alias from the in-memory cache, then the derivative cache disk.
-async fn load_alias(cache: &Disk, mem_limit: u64, alias_path: &str) -> Option<Alias> {
+/// Loads an alias from memory, the shared cache store, then the derivative cache disk.
+async fn load_alias(cache: &Disk, config: &ImageConfig, alias_path: &str) -> Option<Alias> {
+    let mem_limit = config.memory_cache_bytes;
     if let Some(bytes) = memcache::get(mem_limit, alias_path)
         && let Some(alias) = parse_alias(&bytes)
     {
         return Some(alias);
     }
+    if let Some(bytes) = sharedcache::get(config, alias_path).await
+        && let Some(alias) = parse_alias(&bytes)
+    {
+        memcache::put(mem_limit, alias_path, bytes);
+        return Some(alias);
+    }
     if let Ok(bytes) = cache.get(alias_path).await
         && let Some(alias) = parse_alias(&bytes)
     {
+        sharedcache::put(config, alias_path, &bytes).await;
         memcache::put(mem_limit, alias_path, bytes);
         return Some(alias);
     }
@@ -1024,19 +1035,16 @@ async fn load_alias(cache: &Disk, mem_limit: u64, alias_path: &str) -> Option<Al
 }
 
 /// Persists an alias beside the derivative, best-effort on the disk but always in memory.
-async fn store_alias(cache: &Disk, mem_limit: u64, alias_path: &str, alias: &Alias) {
+async fn store_alias(cache: &Disk, config: &ImageConfig, alias_path: &str, alias: &Alias) {
     let bytes = encode_alias(alias);
-    memcache::put(mem_limit, alias_path, bytes.clone());
+    memcache::put(config.memory_cache_bytes, alias_path, bytes.clone());
+    sharedcache::put(config, alias_path, &bytes).await;
     let _ = cache.put(alias_path, bytes).await;
 }
 
-/// Serves a cached derivative for `alias` from memory or disk, if present.
-async fn serve_from_cache(
-    cache: &Disk,
-    mem_limit: u64,
-    ctx: &ServeContext<'_>,
-    alias: &Alias,
-) -> Option<Response> {
+/// Serves a cached derivative for `alias` from memory, the shared store or disk, if present.
+async fn serve_from_cache(cache: &Disk, ctx: &ServeContext<'_>, alias: &Alias) -> Option<Response> {
+    let mem_limit = ctx.config.memory_cache_bytes;
     let cache_file = format!(
         "{}/{}/{}.{}",
         ctx.cache_root,
@@ -1044,34 +1052,29 @@ async fn serve_from_cache(
         alias.hash,
         alias.format.extension()
     );
-    if let Some(cached) = memcache::get(mem_limit, &cache_file) {
-        metrics::record_cache_hit();
-        return Some(cached_response(
-            cached,
-            alias.format,
-            &alias.hash,
-            ctx.config,
-            ctx.max_age,
-            ctx.vary_accept,
-            ctx.vary_hints,
-            ctx.cache_tags.as_deref(),
-        ));
-    }
-    if let Ok(cached) = cache.get(&cache_file).await {
+    let cached = if let Some(cached) = memcache::get(mem_limit, &cache_file) {
+        cached
+    } else if let Some(cached) = sharedcache::get(ctx.config, &cache_file).await {
         memcache::put(mem_limit, &cache_file, cached.clone());
-        metrics::record_cache_hit();
-        return Some(cached_response(
-            cached,
-            alias.format,
-            &alias.hash,
-            ctx.config,
-            ctx.max_age,
-            ctx.vary_accept,
-            ctx.vary_hints,
-            ctx.cache_tags.as_deref(),
-        ));
-    }
-    None
+        cached
+    } else if let Ok(cached) = cache.get(&cache_file).await {
+        sharedcache::put(ctx.config, &cache_file, &cached).await;
+        memcache::put(mem_limit, &cache_file, cached.clone());
+        cached
+    } else {
+        return None;
+    };
+    metrics::record_cache_hit();
+    Some(cached_response(
+        cached,
+        alias.format,
+        &alias.hash,
+        ctx.config,
+        ctx.max_age,
+        ctx.vary_accept,
+        ctx.vary_hints,
+        ctx.cache_tags.as_deref(),
+    ))
 }
 
 pub(crate) fn resolve_disk(name: Option<&str>) -> laravel::Result<Disk> {

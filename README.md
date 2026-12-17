@@ -331,6 +331,9 @@ All settings load automatically from environment variables via Laravel Rust's `S
 | `IMAGE_PRESETS_ONLY` | `false` | Reject raw visual params and only allow `p`/`exp` (with `s`) |
 | `IMAGE_AVIF_SPEED` | `8` | AVIF encode speed `0` (best) .. `10` (fastest) |
 | `IMAGE_MEMORY_CACHE_BYTES` | `0` (off) | Byte budget for an optional in-memory derivative LRU; when set, also enables a 2s source-metadata cache so warm requests skip storage entirely |
+| `IMAGE_CACHE_STORE` | unset (off) | Name of a `laravel-rust` cache store (for example `redis`) used as a shared tier between memory and the cache disk |
+| `IMAGE_CACHE_STORE_MAX_BYTES` | `262144` | Largest encoded derivative kept in that store; bigger images stay on the cache disk only |
+| `IMAGE_CACHE_STORE_TTL` | `86400` | Seconds before a shared-store entry expires |
 | `IMAGE_STRIP_ICC` | `false` | Strip ICC colour profiles from output by default (override per link with `icc=keep`) |
 | `IMAGE_MAX_FRAMES` | `200` | Maximum frames decoded/resized for an animated GIF; more frames (or total pixels across frames above `IMAGE_MAX_PIXELS`) return `422` |
 | `IMAGE_DRIVER` | `pure` | Image driver: `pure` (zero C dependencies) or `vips` (requires `--features vips` and libvips ≥ 8.15; fails at boot otherwise) |
@@ -601,6 +604,21 @@ Use `addon=mono` in a signed URL or call `image.apply_addon("mono", "")?`. The o
 - **Metrics:** the route tracks requests, cache hits/misses, transforms, errors and bytes served. Read a snapshot with `laravel_image::metrics()` (Rust) or `manager.Metrics()` (Go); reset with `reset_metrics()` / `manager.ResetMetrics()`.
 - **Prewarming:** run `laravel image:warm <path> [query]` (Rust) or `go run . image:warm <path> [query]` (Go) to generate and cache a derivative through the same signed-route pipeline before traffic arrives.
 - **Shared/distributed cache:** point `IMAGE_CACHE_DISK` at a shared object-store disk (S3/R2/GCS) so every app node reuses the same derivatives; keep `IMAGE_MEMORY_CACHE_BYTES` as a per-node hot LRU and use `Cache-Tag`/`Surrogate-Key` for CDN purges.
+
+### Shared Redis cache tier
+
+Point `IMAGE_CACHE_DISK` at S3/R2/GCS so every node shares generated images, then add Redis in front of it for small, hot derivatives:
+
+```env
+CACHE_STORE=redis              # or any store defined in your cache config
+IMAGE_CACHE_STORE=redis        # enables the shared tier
+IMAGE_CACHE_STORE_MAX_BYTES=262144
+IMAGE_CACHE_STORE_TTL=86400
+```
+
+Lookup order is **memory → Redis → cache disk → generate**. Thumbnails and alias records (up to `IMAGE_CACHE_STORE_MAX_BYTES`) are served from Redis without an S3 request; larger images stay on the disk. The tier is opt-in, needs `laravel-rust`'s `redis` feature in your app, and any Redis error silently falls back to the disk path.
+
+Notes: values are stored base64-encoded (about 33% overhead). `laravel image:clear` clears the disk and in-process memory but not Redis entries, which expire after `IMAGE_CACHE_STORE_TTL`; a changed source or transform produces a new key anyway. De-duplication of concurrent cold requests is still per process.
 
 ## Performance
 

@@ -49,6 +49,7 @@ mod quality;
 mod quantize;
 mod remote;
 mod route;
+mod sharedcache;
 mod transform;
 #[cfg(feature = "vips")]
 mod vips;
@@ -129,6 +130,17 @@ pub struct ImageConfig {
     /// Byte budget for the optional in-memory derivative LRU (`0` = disabled).
     #[env("IMAGE_MEMORY_CACHE_BYTES", default = 0)]
     pub memory_cache_bytes: u64,
+    /// Name of a `laravel-rust` cache store (for example `redis`) used as a shared tier between
+    /// memory and the cache disk (`IMAGE_CACHE_STORE`, unset = disabled).
+    #[env("IMAGE_CACHE_STORE")]
+    pub cache_store: Option<String>,
+    /// Largest encoded derivative stored in the shared cache store, in bytes
+    /// (`IMAGE_CACHE_STORE_MAX_BYTES`, default 262144).
+    #[env("IMAGE_CACHE_STORE_MAX_BYTES", default = 262_144)]
+    pub cache_store_max_bytes: u64,
+    /// Time-to-live of shared cache store entries in seconds (`IMAGE_CACHE_STORE_TTL`, default 86400).
+    #[env("IMAGE_CACHE_STORE_TTL", default = 86_400)]
+    pub cache_store_ttl: u32,
     /// Strip the ICC colour profile from output by default (`IMAGE_STRIP_ICC`, default false).
     #[env("IMAGE_STRIP_ICC", default = false)]
     pub strip_icc: bool,
@@ -171,6 +183,9 @@ impl fmt::Debug for ImageConfig {
             .field("presets", &self.presets)
             .field("presets_only", &self.presets_only)
             .field("memory_cache_bytes", &self.memory_cache_bytes)
+            .field("cache_store", &self.cache_store)
+            .field("cache_store_max_bytes", &self.cache_store_max_bytes)
+            .field("cache_store_ttl", &self.cache_store_ttl)
             .field("strip_icc", &self.strip_icc)
             .field("max_frames", &self.max_frames)
             .field("driver", &self.driver)

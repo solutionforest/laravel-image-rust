@@ -1118,3 +1118,95 @@ async fn previous_app_key_verifies_and_bad_signature_fails() {
     let forged = signed_url("/img", "attacker-key", "photos/rot.png", &transform).expect("forged");
     app.get(&forged).await.assert_status(403);
 }
+
+async fn test_app_with_shared_store(max_bytes: u64) -> Application {
+    let app = Application::configure()
+        .with_providers(|providers| {
+            providers.add(ImageServiceProvider);
+        })
+        .with_config(move |config, _| {
+            config.app.key = Some(TEST_KEY.to_owned());
+            let img = config.section_mut::<ImageConfig>();
+            img.max_dimension = 1000;
+            img.max_pixels = 1_000_000;
+            img.cache_store = Some("memory".to_owned());
+            img.cache_store_max_bytes = max_bytes;
+        })
+        .create();
+    app.boot().await.expect("boot app");
+    app
+}
+
+/// Seeds a source image, requests a signed derivative, wipes the cache disk, and requests again.
+/// Returns `(served_with_same_etag, derivative_present_on_disk_afterwards)`.
+async fn serve_after_disk_wipe(app: &Application) -> (bool, bool) {
+    let signed = app
+        .scope(async || {
+            let _fake = storage::fake("local");
+            let png = Image::create_with_color(400, 200, Color::rgb(50, 110, 210))
+                .to_png()
+                .to_bytes()
+                .expect("encode seed png");
+            storage::disk("local")
+                .expect("local disk")
+                .put("photos/shared.png", Bytes::from(png))
+                .await
+                .expect("put seed image");
+            url(
+                "photos/shared.png",
+                &Transform::new().width(60).format(Format::Png),
+            )
+            .expect("url")
+        })
+        .await;
+
+    let first = app.get(&signed).await;
+    first.assert_ok();
+    let etag = first.header("etag").expect("etag").to_owned();
+
+    app.scope(async || {
+        storage::disk("local")
+            .expect("local disk")
+            .delete_directory(".image-cache")
+            .await
+            .expect("wipe cache disk");
+    })
+    .await;
+
+    let second = app.get(&signed).await;
+    let same = second.header("etag") == Some(etag.as_str());
+    let ok = second.status() == 200;
+    let on_disk = app
+        .scope(async || {
+            let key = etag.trim_start_matches("W/").trim_matches('"').to_owned();
+            storage::disk("local")
+                .expect("local disk")
+                .get(&format!(".image-cache/photos/shared.png/{key}.png"))
+                .await
+                .is_ok()
+        })
+        .await;
+    (ok && same, on_disk)
+}
+
+#[tokio::test]
+async fn shared_cache_store_serves_when_disk_is_empty() {
+    let app = test_app_with_shared_store(262_144).await;
+    let (served, regenerated_on_disk) = serve_after_disk_wipe(&app).await;
+    assert!(served, "derivative must be served from the shared store");
+    assert!(
+        !regenerated_on_disk,
+        "a shared-store hit must not regenerate the derivative"
+    );
+}
+
+#[tokio::test]
+async fn shared_cache_store_skips_oversized_derivatives() {
+    let app = test_app_with_shared_store(1).await;
+    let (served, regenerated_on_disk) = serve_after_disk_wipe(&app).await;
+    assert!(served, "oversized derivative falls back to regeneration");
+    assert!(
+        regenerated_on_disk,
+        "regeneration must refill the cache disk"
+    );
+}

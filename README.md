@@ -1,5 +1,7 @@
 # Laravel Image for Rust
 
+[![crates.io](https://img.shields.io/crates/v/solutionforest-laravel-image.svg)](https://crates.io/crates/solutionforest-laravel-image)
+[![docs.rs](https://img.shields.io/docsrs/solutionforest-laravel-image)](https://docs.rs/solutionforest-laravel-image)
 [![CI](https://github.com/solutionforest/laravel-image-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/solutionforest/laravel-image-rust/actions/workflows/ci.yml)
 [![Security & Licenses](https://github.com/solutionforest/laravel-image-rust/actions/workflows/security.yml/badge.svg)](https://github.com/solutionforest/laravel-image-rust/actions/workflows/security.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -12,7 +14,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 
 [![Copper sandstone cliffs frame a turquoise river at sunset](docs/assets/social.jpg)](https://solutionforest.github.io/laravel-image-rust/)
 
-[Documentation](https://solutionforest.github.io/laravel-image-rust/) · [Quick start](https://solutionforest.github.io/laravel-image-rust/#quick-start) · [Signed image URLs](https://solutionforest.github.io/laravel-image-rust/#signed-urls)
+[Documentation](https://solutionforest.github.io/laravel-image-rust/) · [API reference (docs.rs)](https://docs.rs/solutionforest-laravel-image) · [crates.io](https://crates.io/crates/solutionforest-laravel-image) · [Quick start](https://solutionforest.github.io/laravel-image-rust/#quick-start) · [Signed image URLs](https://solutionforest.github.io/laravel-image-rust/#signed-urls)
 
 > **Table of Contents**
 > [Highlights](#highlights) · [Why This Library?](#why-this-library) · [Compatibility](#compatibility) · [Quick Start](#quick-start) · [Fluent API](#fluent-manipulation-api) · [Dynamic Signed URLs](#dynamic-on-the-fly-signed-urls) · [Image Drivers](#image-drivers) · [Performance](#performance) · [Configuration](#configuration) · [Custom Drivers](#writing-your-own-driver) · [Quality & Testing](#quality--testing)
@@ -64,10 +66,22 @@ The library tracks Laravel Rust minor releases; because `laravel-rust` is pre-1.
 
 ### 1. Add the dependency
 
+The crate is published on [crates.io](https://crates.io/crates/solutionforest-laravel-image):
+
+```sh
+cargo add solutionforest-laravel-image
+```
+
+or in `Cargo.toml`:
+
 ```toml
 [dependencies]
-solutionforest-laravel-image = { git = "https://github.com/solutionforest/laravel-image-rust" }
+solutionforest-laravel-image = "0.3"
 ```
+
+The package name is `solutionforest-laravel-image`; the library is imported as `laravel_image` (`use laravel_image::Image;`).
+
+> To track unreleased changes on `main`, use `solutionforest-laravel-image = { git = "https://github.com/solutionforest/laravel-image-rust" }` instead.
 
 > **Optional libvips driver:** add `features = ["vips"]` and set `IMAGE_DRIVER=vips` for faster cold thumbnails and AVIF. See [Image Drivers](#image-drivers).
 >
@@ -373,7 +387,7 @@ apk add --no-cache vips vips-heif   # vips-heif adds AVIF encoding via libheif
 
 ```toml
 [dependencies]
-solutionforest-laravel-image = { git = "https://github.com/solutionforest/laravel-image-rust", features = ["vips"] }
+solutionforest-laravel-image = { version = "0.3", features = ["vips"] }
 ```
 
 or `cargo build --release --features vips`.

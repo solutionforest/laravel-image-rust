@@ -17,7 +17,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 [Documentation](https://solutionforest.github.io/laravel-image-rust/) · [API reference (docs.rs)](https://docs.rs/solutionforest-laravel-image) · [crates.io](https://crates.io/crates/solutionforest-laravel-image) · [Quick start](https://solutionforest.github.io/laravel-image-rust/#quick-start) · [Signed image URLs](https://solutionforest.github.io/laravel-image-rust/#signed-urls)
 
 > **Table of Contents**
-> [Highlights](#highlights) · [Why This Library?](#why-this-library) · [Compatibility](#compatibility) · [Quick Start](#quick-start) · [Fluent API](#fluent-manipulation-api) · [Dynamic Signed URLs](#dynamic-on-the-fly-signed-urls) · [Image Drivers](#image-drivers) · [Performance](#performance) · [Configuration](#configuration) · [Custom Drivers](#writing-your-own-driver) · [Quality & Testing](#quality--testing)
+> [Highlights](#highlights) · [Why This Library?](#why-this-library) · [Compatibility](#compatibility) · [Quick Start](#quick-start) · [Fluent API](#fluent-manipulation-api) · [Dynamic Signed URLs](#dynamic-on-the-fly-signed-urls) · [Image Drivers](#image-drivers) · [Background removal](#add-background-removal) · [Performance](#performance) · [Configuration](#configuration) · [Custom Drivers](#writing-your-own-driver) · [Quality & Testing](#quality--testing)
 
 ---
 
@@ -30,7 +30,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 - **Expiring links, named URL presets & `srcset`** — optional signed `exp=<unix>` expiry, `p=<name>` presets from `IMAGE_PRESETS`, an `IMAGE_PRESETS_ONLY` lockdown mode, and width/DPR `srcset` helpers.
 - **Production guardrails built in** — constant-time HMAC-SHA256 signature verification, strict query whitelist, pre-decode pixel limits (`IMAGE_MAX_PIXELS`), disk derivative caching, weak `ETag` + `304 Not Modified`, singleflight deduplication, core-bounded concurrency, and `laravel image:clear`.
 - **TinyPNG & Cloudflare Images parity** — perceptual `q=auto*` (SSIMULACRA2), MIT palette-quantized PNG (≥50% smaller on UI/icon PNGs, transparency preserved), `pos=smart` saliency cropping, `trim`, opt-in `Cache-Tag`/`Surrogate-Key` purge headers, and a ThumbHash LQIP helper.
-- **Addon/plugin API** — register named post-transform plugins (`addon=<name>` / `addon_opt`) for background removal sidecars, ML hooks, or brand-specific effects without changing the core.
+- **[Background removal](#add-background-removal)** — the optional `rmbg` add-on creates transparent PNGs and solid-color backgrounds locally. You can also [write a custom addon](#write-a-custom-addon) for your own effects.
 - **Cross-language contract** — shares `contracts/golden-vectors.json` with [`solutionforest/laravel-image-go`](https://github.com/solutionforest/laravel-image-go), so Rust and Go services behind the same CDN generate and verify identical signed URLs.
 
 ---
@@ -66,23 +66,16 @@ The library tracks Laravel Rust minor releases; because `laravel-rust` is pre-1.
 
 ### 1. Add the dependency
 
-The crate is published on [crates.io](https://crates.io/crates/solutionforest-laravel-image):
+Run this command in your application's directory to install the [core crate](https://crates.io/crates/solutionforest-laravel-image).
 
 ```sh
-cargo add solutionforest-laravel-image
+cargo add solutionforest-laravel-image@0.3
 ```
 
-or in `Cargo.toml`:
+Cargo updates `[dependencies]` in `Cargo.toml` automatically. Import the library as `laravel_image`, for example `use laravel_image::Image;`.
 
-```toml
-[dependencies]
-solutionforest-laravel-image = "0.3"
-```
-
-The package name is `solutionforest-laravel-image`; the library is imported as `laravel_image` (`use laravel_image::Image;`).
-
-> To track unreleased changes on `main`, use `solutionforest-laravel-image = { git = "https://github.com/solutionforest/laravel-image-rust" }` instead.
-
+> **Optional background removal** — [Add the ONNX addon](#add-background-removal) for transparent cut-outs or solid backgrounds.
+>
 > **Optional libvips driver:** add `features = ["vips"]` and set `IMAGE_DRIVER=vips` for faster cold thumbnails and AVIF. See [Image Drivers](#image-drivers).
 >
 > **Optional lossy WebP encoding:** enable `--features webp-lossy` (uses BSD-3-Clause `libwebp`, requires a C compiler). Default pure-Rust WebP uses lossless encoding, and AVIF encoding is built in via pure-Rust `ravif`.
@@ -507,28 +500,101 @@ let tinted = img.transform(&RedTint)?;
 
 ## Addons & plugins
 
-Optional capabilities (such as background removal via a sidecar/model, branded filters or custom ML post-processing) can be registered as named addons without adding dependencies to the core library:
+### Add background removal
+
+The [`rmbg` add-on](https://crates.io/crates/solutionforest-laravel-image-rmbg) runs on your server. It can turn a photo into a transparent cut-out or place the subject against a solid color. It ships as a separate crate in this repository, so the core library stays free of ONNX dependencies.
+
+![A kingfisher on its original background, a checkerboard showing PNG transparency, and a pale blue background](https://raw.githubusercontent.com/solutionforest/laravel-image-rust/8d5e281cd8d0cb0bdd5c50133ce2c1a83bcbc027/docs/assets/rmbg.png)
+
+*The same [kingfisher photo](https://commons.wikimedia.org/wiki/File:Branch-bird-wing-wildlife-portrait.jpg) (CC0), cropped and processed with U2Netp. The checkerboard shows transparency.*
+
+#### 1. Install the add-on
+
+After [Quick Start](#quick-start), add the companion crate alongside core 0.3.
+
+```sh
+cargo add solutionforest-laravel-image-rmbg@0.1
+```
+
+Use the same source for both crates so they share the addon registry. If you track `main`, add both from Git with `cargo add --git https://github.com/solutionforest/laravel-image-rust solutionforest-laravel-image solutionforest-laravel-image-rmbg`.
+
+#### 2. Set up the runtime and model
+
+Install [ONNX Runtime](https://github.com/microsoft/onnxruntime/releases) 1.31+ for your platform and download [u2netp.onnx](https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx). The build downloads neither file. Set both paths in your application environment. This example uses Linux with ONNX Runtime 1.31.1.
+
+```sh
+export RMBG_RUNTIME=/opt/onnxruntime/lib/libonnxruntime.so.1.31.1
+export RMBG_MODEL=/opt/models/u2netp.onnx
+```
+
+Check the license for your model weights. The [U-2-Net project](https://github.com/xuebinqin/U-2-Net) uses Apache-2.0. [BRIA RMBG-1.4](https://huggingface.co/briaai/RMBG-1.4) requires separate terms for commercial use.
+
+#### 3. Save a cut-out
+
+Register the add-on once at startup, before other code initializes ONNX Runtime. Pass `""` for the default soft mask or `bg=d6e3ff` for the blue background shown above.
+
+```rust
+use std::sync::Arc;
+use laravel_image::{Error, Image, register_addon};
+use laravel_image_rmbg::RmbgAddon;
+
+fn main() -> Result<(), Error> {
+    register_addon(Arc::new(RmbgAddon::from_env()?))?;
+
+    let photo = Image::from_path("kingfisher.jpg")?;
+    photo.clone().apply_addon("rmbg", "")?.save("cutout.png")?;
+    photo.apply_addon("rmbg", "bg=d6e3ff")?.save("blue.jpg")?;
+    Ok(())
+}
+```
+
+#### 4. Generate a signed URL
+
+Pass the signing key from your server configuration. The helper encodes the comma-separated options and signs the result.
+
+```rust
+use laravel_image::{Format, Transform, signed_url};
+
+fn cutout_url(key: &str) -> Result<String, laravel_image::Error> {
+    let transform = Transform::new()
+        .format(Format::Png)
+        .addon("rmbg", "threshold=100,binary=true");
+    signed_url("/img", key, "kingfisher.jpg", &transform)
+}
+```
+
+| Option | Effect |
+| --- | --- |
+| `threshold=10` | Clear mask values at or below 10 and rescale the rest. Accepts 0–255. Defaults to 0 for soft masks. |
+| `binary=true` | Keep source alpha above the threshold and clear the rest. The default binary threshold is 128. |
+| `bg=d6e3ff` | Composite onto an opaque six-digit RGB color. Omit for transparency. |
+
+Use `fm=png` or `fm=webp` to preserve transparency. JPEG drops alpha and `fm=auto` can fall back to JPEG. For animated sources, set `anim=first`.
+
+See the [add-on guide](addons/rmbg/README.md#configure-inference) for model presets, session limits and CPU threads. When switching models, restart workers and run `laravel image:clear` because the cache key excludes the model file.
+
+### Write a custom addon
+
+Register a named `ImageAddon` for custom post-processing. The route runs it after transforms and overlays, before encoding. The derivative cache and metrics apply automatically. Unknown addons return `400`.
 
 ```rust
 use std::sync::Arc;
 use laravel_image::{Error, Image, ImageAddon, register_addon};
 
 #[derive(Debug)]
-struct RemoveBg;
+struct Monochrome;
 
-impl ImageAddon for RemoveBg {
-    fn name(&self) -> &str { "removebg" }
-    fn apply(&self, image: Image, options: &str) -> Result<Image, Error> {
-        // Call your sidecar/model here and return an image with alpha.
-        let _ = options;
-        Ok(image)
+impl ImageAddon for Monochrome {
+    fn name(&self) -> &str { "mono" }
+    fn apply(&self, image: Image, _options: &str) -> Result<Image, Error> {
+        Ok(image.grayscale())
     }
 }
 
-register_addon(Arc::new(RemoveBg))?;
+register_addon(Arc::new(Monochrome))?;
 ```
 
-Enable it with the signed URL `addon=removebg` plus optional `addon_opt=<percent-encoded value>` (for example `addon=removebg&addon_opt=mode%3Dfast`), or fluently with `Image::apply_addon("removebg", "mode=fast")`. Addons run after the standard transform/overlay and before encoding; the derivative cache and metrics apply automatically. Unknown addons return `400`, and animated output requires `anim=first` when an addon is selected. Addon plugins are opt-in at runtime: register them at boot, keep heavy sidecars/queues outside request hot paths, and cache the result.
+Use `addon=mono` in a signed URL or call `image.apply_addon("mono", "")?`. The optional `addon_opt` parameter reaches `apply` as a decoded string.
 
 ## Observability, warming & shared cache
 
